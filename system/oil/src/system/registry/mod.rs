@@ -1,4 +1,5 @@
 pub mod apk;
+mod version;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -17,6 +18,31 @@ pub struct PackageMetadata {
     pub provides: Vec<String>,
 }
 
+impl PackageMetadata {
+    fn satisfies_dependency(&self, dependency: &str, installed_version: &str) -> bool {
+        let name = parse_dep_name(dependency);
+        let constraint = dependency.trim()[name.len()..].trim();
+        if self.name == name && version::satisfies(installed_version, constraint) {
+            return true;
+        }
+        self.provides.iter().any(|provided| {
+            if parse_dep_name(provided) != name {
+                return false;
+            }
+            if constraint.is_empty() {
+                return true;
+            }
+            // The index describes this version's provides, not an older installed version's.
+            installed_version == self.version
+                && provided[name.len()..]
+                    .strip_prefix('=')
+                    .is_some_and(|provided_version| {
+                        version::satisfies(provided_version, constraint)
+                    })
+        })
+    }
+}
+
 pub struct PackageIndex<'a> {
     pub packages: &'a [PackageMetadata],
     name_index: HashMap<&'a str, usize>,
@@ -30,7 +56,7 @@ impl<'a> PackageIndex<'a> {
 
         for (i, pkg) in packages.iter().enumerate() {
             for prov in &pkg.provides {
-                provides_index.entry(prov.as_str()).or_insert(i);
+                provides_index.entry(parse_dep_name(prov)).or_insert(i);
             }
             name_index.entry(pkg.name.as_str()).or_insert(i);
         }
@@ -54,7 +80,8 @@ impl<'a> PackageIndex<'a> {
 
     /// Resolve `roots` and their transitive dependencies into install order
     /// (dependencies before dependents). Skips names present in `skip`.
-    pub fn resolve_install_order<F: Fn(&str) -> bool + Copy>(
+    /// `skip` returns the installed version only for intact packages.
+    pub fn resolve_install_order<'s, F: Fn(&str) -> Option<&'s str> + Copy>(
         &self,
         roots: &[String],
         skip: F,
@@ -67,29 +94,61 @@ impl<'a> PackageIndex<'a> {
             self.visit_install_deps(root, skip, &mut visiting, &mut scheduled, &mut order)?;
         }
 
+        for dependency in roots
+            .iter()
+            .chain(order.iter().flat_map(|pkg| &pkg.depends))
+        {
+            if parse_dep_name(dependency).is_empty() {
+                continue;
+            }
+            let installed = |name: &str| skip(name).filter(|_| !scheduled.contains(name));
+            if !order
+                .iter()
+                .any(|pkg| pkg.satisfies_dependency(dependency, &pkg.version))
+                && !self.installed_satisfies(dependency, installed)
+            {
+                return Err(OilError::Install(format!(
+                    "conflicting dependency {dependency}"
+                )));
+            }
+        }
         Ok(order)
     }
 
-    fn visit_install_deps<F: Fn(&str) -> bool + Copy>(
+    fn installed_satisfies<'s, F: Fn(&str) -> Option<&'s str>>(
         &self,
-        name: &str,
+        dependency: &str,
+        installed: F,
+    ) -> bool {
+        let name = parse_dep_name(dependency);
+        let constraint = dependency.trim()[name.len()..].trim();
+        installed(name).is_some_and(|version| version::satisfies(version, constraint))
+            || self.packages.iter().any(|pkg| {
+                installed(&pkg.name)
+                    .is_some_and(|version| pkg.satisfies_dependency(dependency, version))
+            })
+    }
+
+    fn visit_install_deps<'s, F: Fn(&str) -> Option<&'s str> + Copy>(
+        &self,
+        dependency: &str,
         skip: F,
         visiting: &mut HashSet<&'a str>,
         scheduled: &mut HashSet<&'a str>,
         order: &mut Vec<&'a PackageMetadata>,
     ) -> Result<()> {
-        if skip(name)
-            || self.packages.iter().any(|pkg| {
-                (pkg.name == name || pkg.provides.iter().any(|provided| provided == name))
-                    && skip(&pkg.name)
-            })
-        {
+        let name = parse_dep_name(dependency);
+        if self.installed_satisfies(dependency, skip) {
             return Ok(());
         }
 
         let pkg = self
-            .find(name)
-            .ok_or_else(|| OilError::FormulaNotFound(name.to_string()))?;
+            .packages
+            .iter()
+            .filter(|pkg| pkg.name == name)
+            .chain(self.packages.iter().filter(|pkg| pkg.name != name))
+            .find(|pkg| pkg.satisfies_dependency(dependency, &pkg.version))
+            .ok_or_else(|| OilError::FormulaNotFound(dependency.to_string()))?;
 
         if scheduled.contains(pkg.name.as_str()) {
             return Ok(());
@@ -109,7 +168,7 @@ impl<'a> PackageIndex<'a> {
             if dep_name.is_empty() {
                 continue;
             }
-            self.visit_install_deps(dep_name, skip, visiting, scheduled, order)?;
+            self.visit_install_deps(dep, skip, visiting, scheduled, order)?;
         }
 
         visiting.remove(pkg.name.as_str());
@@ -338,7 +397,9 @@ mod tests {
         let index = PackageIndex::new(&pkgs);
         let skip: HashSet<String> = HashSet::new();
         let order = index
-            .resolve_install_order(&["app".to_string()], |n| skip.contains(n))
+            .resolve_install_order(&["app".to_string()], |n| {
+                skip.contains(n).then_some("1.0.0")
+            })
             .expect("resolve order");
         let names: Vec<&str> = order.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["liba", "app"]);
@@ -354,7 +415,9 @@ mod tests {
         let index = PackageIndex::new(&pkgs);
         let skip: HashSet<String> = HashSet::new();
         let order = index
-            .resolve_install_order(&["app".to_string()], |n| skip.contains(n))
+            .resolve_install_order(&["app".to_string()], |n| {
+                skip.contains(n).then_some("1.0.0")
+            })
             .expect("resolve order");
         let names: Vec<&str> = order.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["liba", "libb", "app"]);
@@ -369,7 +432,9 @@ mod tests {
         let index = PackageIndex::new(&pkgs);
         let skip = HashSet::from(["liba".to_string()]);
         let order = index
-            .resolve_install_order(&["app".to_string()], |n| skip.contains(n))
+            .resolve_install_order(&["app".to_string()], |n| {
+                skip.contains(n).then_some("1.0.0")
+            })
             .expect("resolve order");
         let names: Vec<&str> = order.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["app"]);
@@ -383,7 +448,8 @@ mod tests {
         ];
         let index = PackageIndex::new(&pkgs);
         let skip: HashSet<String> = HashSet::new();
-        let result = index.resolve_install_order(&["a".to_string()], |n| skip.contains(n));
+        let result = index
+            .resolve_install_order(&["a".to_string()], |n| skip.contains(n).then_some("1.0.0"));
         assert!(result.is_err());
         let err = result.expect_err("circular dep").to_string();
         assert!(err.contains("circular dependency"));
@@ -400,7 +466,7 @@ mod tests {
         let index = PackageIndex::new(&pkgs);
         let skip: HashSet<String> = HashSet::new();
         let order = index
-            .resolve_install_order(&["a".to_string()], |n| skip.contains(n))
+            .resolve_install_order(&["a".to_string()], |n| skip.contains(n).then_some("1.0.0"))
             .expect("resolve order");
         let names: Vec<&str> = order.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["d", "b", "c", "a"]);
@@ -417,10 +483,9 @@ mod tests {
         let index = PackageIndex::new(&pkgs);
         let skip: HashSet<String> = HashSet::new();
         let order = index
-            .resolve_install_order(
-                &["app1".to_string(), "app2".to_string()],
-                |n| skip.contains(n),
-            )
+            .resolve_install_order(&["app1".to_string(), "app2".to_string()], |n| {
+                skip.contains(n).then_some("1.0.0")
+            })
             .expect("resolve order");
         let names: Vec<&str> = order.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["liba", "app1", "libb", "app2"]);
@@ -433,7 +498,9 @@ mod tests {
         ];
         let index = PackageIndex::new(&pkgs);
         let skip: HashSet<String> = HashSet::new();
-        let result = index.resolve_install_order(&["app".to_string()], |n| skip.contains(n));
+        let result = index.resolve_install_order(&["app".to_string()], |n| {
+            skip.contains(n).then_some("1.0.0")
+        });
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), OilError::FormulaNotFound(_)));
     }
@@ -443,7 +510,9 @@ mod tests {
         let pkgs = vec![sample_pkg("app", vec!["nonexistent".to_string()])];
         let index = PackageIndex::new(&pkgs);
         let skip: HashSet<String> = HashSet::new();
-        let result = index.resolve_install_order(&["app".to_string()], |n| skip.contains(n));
+        let result = index.resolve_install_order(&["app".to_string()], |n| {
+            skip.contains(n).then_some("1.0.0")
+        });
         assert!(result.is_err());
         match result.unwrap_err() {
             OilError::FormulaNotFound(name) => assert_eq!(name, "nonexistent"),
@@ -461,10 +530,101 @@ mod tests {
         let index = PackageIndex::new(&pkgs);
         let skip: HashSet<String> = HashSet::new();
         let order = index
-            .resolve_install_order(&["app1".to_string(), "app2".to_string()], |n| skip.contains(n))
+            .resolve_install_order(&["app1".to_string(), "app2".to_string()], |n| {
+                skip.contains(n).then_some("1.0.0")
+            })
             .expect("resolve order");
         let names: Vec<&str> = order.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["libshared", "app1", "app2"]);
+    }
+
+    #[test]
+    fn resolves_constrained_dependencies_using_installed_and_candidate_versions() {
+        let mut runtime = sample_pkg("runtime", vec![]);
+        runtime.version = "2".into();
+        let packages = vec![
+            sample_pkg("app", vec!["runtime>=2".into()]),
+            sample_pkg("runtime", vec![]),
+            runtime,
+        ];
+        let index = PackageIndex::new(&packages);
+        for (installed, expected) in [("1", vec!["runtime", "app"]), ("2", vec!["app"])] {
+            let order = index
+                .resolve_install_order(&["app".into()], |name| {
+                    (name == "runtime").then_some(installed)
+                })
+                .unwrap();
+            assert_eq!(
+                order
+                    .iter()
+                    .map(|pkg| pkg.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            if installed == "1" {
+                assert_eq!(order[0].version, "2");
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_a_plan_that_would_invalidate_an_earlier_dependency() {
+        let mut newer = sample_pkg("runtime", vec![]);
+        newer.version = "2".into();
+        let packages = vec![
+            sample_pkg("app", vec!["runtime<2".into(), "runtime>=2".into()]),
+            sample_pkg("runtime", vec![]),
+            newer,
+        ];
+        let index = PackageIndex::new(&packages);
+        for installed in [None, Some("1")] {
+            assert!(index
+                .resolve_install_order(&["app".into()], |name| {
+                    (name == "runtime").then_some(installed).flatten()
+                })
+                .is_err());
+        }
+        assert!(index
+            .resolve_install_order(&["runtime<2".into(), "runtime>=2".into()], |_| None)
+            .is_err());
+    }
+
+    #[test]
+    fn constrained_virtual_dependencies_use_advertised_versions_of_intact_installed_providers() {
+        let mut first = sample_pkg("first-runtime", vec![]);
+        first.version = "9".into();
+        first.provides = vec!["runtime-api=1".into()];
+        let mut second = sample_pkg("second-runtime", vec![]);
+        second.provides = vec!["runtime-api=2".into()];
+        let mut unversioned = sample_pkg("unversioned-runtime", vec![]);
+        unversioned.version = "99".into();
+        unversioned.provides = vec!["runtime-api".into()];
+        let packages = vec![
+            sample_pkg("app", vec!["runtime-api>=2".into()]),
+            first,
+            unversioned,
+            second,
+        ];
+        let index = PackageIndex::new(&packages);
+        for (name, version, expected) in [
+            ("first-runtime", "9", vec!["second-runtime", "app"]),
+            ("unversioned-runtime", "99", vec!["second-runtime", "app"]),
+            ("second-runtime", "0.9", vec!["second-runtime", "app"]),
+            ("second-runtime", "1.0.0", vec!["app"]),
+        ] {
+            let order = index
+                .resolve_install_order(&["app".into()], |candidate| {
+                    (candidate == name).then_some(version)
+                })
+                .unwrap();
+            assert_eq!(
+                order
+                    .iter()
+                    .map(|pkg| pkg.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -475,7 +635,9 @@ mod tests {
         let index = PackageIndex::new(&pkgs);
         let skip: HashSet<String> = HashSet::new();
         let order = index
-            .resolve_install_order(&["app".to_string()], |n| skip.contains(n))
+            .resolve_install_order(&["app".to_string()], |n| {
+                skip.contains(n).then_some("1.0.0")
+            })
             .expect("resolve order");
         let names: Vec<&str> = order.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["app"]);
@@ -490,7 +652,9 @@ mod tests {
         let index = PackageIndex::new(&pkgs);
         let skip = HashSet::from(["app".to_string()]);
         let order = index
-            .resolve_install_order(&["app".to_string()], |n| skip.contains(n))
+            .resolve_install_order(&["app".to_string()], |n| {
+                skip.contains(n).then_some("1.0.0")
+            })
             .expect("resolve order");
         let names: Vec<&str> = order.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, Vec::<&str>::new());
@@ -499,7 +663,7 @@ mod tests {
     #[test]
     fn test_resolve_install_order_canonicalizes_provider_aliases() {
         let mut provider = sample_pkg("runtime", vec![]);
-        provider.provides = vec!["virtual-runtime".to_string()];
+        provider.provides = vec!["virtual-runtime=2".to_string()];
         let pkgs = vec![
             sample_pkg("app", vec!["virtual-runtime>=2".to_string()]),
             provider,
@@ -512,21 +676,26 @@ mod tests {
                     "runtime".to_string(),
                     "virtual-runtime".to_string(),
                 ],
-                |_| false,
+                |_| None,
             )
             .expect("aliases schedule their provider only once");
         assert_eq!(
-            order.iter().map(|pkg| pkg.name.as_str()).collect::<Vec<_>>(),
+            order
+                .iter()
+                .map(|pkg| pkg.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["runtime", "app"]
         );
 
         let mut second_provider = sample_pkg("installed-runtime", vec![]);
-        second_provider.provides = vec!["virtual-runtime".to_string()];
+        second_provider.provides = vec!["virtual-runtime=2".to_string()];
         let mut pkgs = pkgs;
         pkgs.push(second_provider);
         let index = PackageIndex::new(&pkgs);
         let order = index
-            .resolve_install_order(&["app".to_string()], |name| name == "installed-runtime")
+            .resolve_install_order(&["app".to_string()], |name| {
+                (name == "installed-runtime").then_some("1.0.0")
+            })
             .expect("any installed provider satisfies the virtual dependency");
         assert_eq!(
             order
@@ -548,25 +717,32 @@ mod tests {
         ];
         let index = PackageIndex::new(&pkgs);
         let err = index
-            .resolve_install_order(&["app".to_string()], |_| false)
+            .resolve_install_order(&["app".to_string()], |_| None)
             .expect_err("cycle through an alias must fail");
         assert!(
             matches!(err, OilError::Install(message) if message == "circular dependency involving app")
         );
         let err = index
-            .resolve_install_order(&["broken".to_string()], |_| false)
+            .resolve_install_order(&["broken".to_string()], |_| None)
             .expect_err("missing dependency must fail");
-        assert!(matches!(err, OilError::FormulaNotFound(name) if name == "missing"));
+        assert!(matches!(err, OilError::FormulaNotFound(name) if name == "missing>=2"));
 
         let order = index
-            .resolve_install_order(&["app".to_string()], |name| name == "virtual-runtime")
+            .resolve_install_order(&["app".to_string()], |name| {
+                (name == "virtual-runtime").then_some("1.0.0")
+            })
             .expect("a new resolution starts clean and honors alias skips");
         assert_eq!(
-            order.iter().map(|pkg| pkg.name.as_str()).collect::<Vec<_>>(),
+            order
+                .iter()
+                .map(|pkg| pkg.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["app"]
         );
         let order = index
-            .resolve_install_order(&["absent".to_string()], |name| name == "absent")
+            .resolve_install_order(&["absent".to_string()], |name| {
+                (name == "absent").then_some("1.0.0")
+            })
             .expect("skipped names do not need to exist in the index");
         assert!(order.is_empty());
     }

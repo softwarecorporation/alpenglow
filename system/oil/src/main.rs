@@ -388,13 +388,14 @@ fn select_sync_package<'a>(
         .ok_or_else(|| error::OilError::FormulaNotFound(name.to_string()))?;
     let broken = state.broken_packages(root);
     let order = index.resolve_install_order(&[name.to_string()], |dependency| {
-        dependency != name
-            && state.get(dependency).is_some()
-            && !broken.iter().any(|broken| broken == dependency)
+        state
+            .get(dependency)
+            .filter(|_| dependency != name && !broken.iter().any(|broken| broken == dependency))
+            .map(|pkg| pkg.version.as_str())
     })?;
     if order.iter().any(|dependency| dependency.name != pkg.name) {
         return Err(error::OilError::Install(format!(
-            "{name} needs missing dependencies; run oil install to install them before sync"
+            "{name} has unsatisfied dependencies; install or upgrade them before sync"
         )));
     }
     Ok(pkg)
@@ -582,7 +583,10 @@ fn run_install(packages: Vec<String>, dry_run: bool) -> Result<()> {
     let index = PackageIndex::new(&registry_packages);
     let broken = state.broken_packages(&install::package_root()?);
     let order = index.resolve_install_order(&pending, |name| {
-        state.get(name).is_some() && !broken.iter().any(|broken| broken == name)
+        state
+            .get(name)
+            .filter(|_| !broken.iter().any(|broken| broken == name))
+            .map(|pkg| pkg.version.as_str())
     })?;
 
     let dest = if !dry_run {
@@ -1079,6 +1083,57 @@ mod tests {
         assert_eq!(state.get("app").unwrap().version, "2");
         state.save()?;
         assert!(install::InstallState::at(root.path())?.broken_packages(root.path()).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sync_refuses_an_installed_dependency_with_an_unsatisfied_version() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let packages = vec![
+            system::registry::PackageMetadata {
+                name: "app".into(),
+                version: "2".into(),
+                description: String::new(),
+                download_url: String::new(),
+                sha256: None,
+                installed_size: 0,
+                depends: vec!["runtime>=2".into()],
+                provides: vec![],
+            },
+            system::registry::PackageMetadata {
+                name: "runtime".into(),
+                version: "2".into(),
+                description: String::new(),
+                download_url: String::new(),
+                sha256: None,
+                installed_size: 0,
+                depends: vec![],
+                provides: vec![],
+            },
+        ];
+        let index = PackageIndex::new(&packages);
+        let mut state = install::InstallState::at(root.path())?;
+        state.mark_installed("app", Some("1"));
+        state.mark_installed("runtime", Some("1"));
+        let file = root.path().join("runtime");
+        std::fs::write(&file, "intact but too old")?;
+        state.set_files("runtime", root.path(), &[file]);
+        assert!(select_sync_package(&index, "app", &state, root.path()).is_err());
+        state.set_files("app", root.path(), &[root.path().join("app")]);
+        let outcome = sync_package_root(&mut state, root.path(), |name, state| {
+            let pkg = select_sync_package(&index, name, state, root.path())?;
+            std::fs::write(root.path().join(name), "must not be extracted")?;
+            Ok((pkg.version.clone(), vec![root.path().join(name)]))
+        });
+        assert_eq!(outcome.failed.len(), 1);
+        assert!(outcome.repaired.is_empty());
+        assert!(!root.path().join("app").exists());
+        assert_eq!(state.get("app").unwrap().version, "1");
+        assert!(state.get("app").unwrap().repair_pending);
+        for version in ["2", "2.1-r0", "10"] {
+            state.mark_installed("runtime", Some(version));
+            assert!(select_sync_package(&index, "app", &state, root.path()).is_ok());
+        }
         Ok(())
     }
 
