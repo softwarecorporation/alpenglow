@@ -356,9 +356,10 @@ UNIT
     echo "nameserver 127.0.0.1" > "${ROOTFS_DIR}/etc/resolv.conf"
   fi
   if [ -x "${ROOTFS_DIR}/usr/sbin/sdhcp" ]; then
+    cp "${BACKEND_DIR}/scripts/start-sdhcp.sh" "${ROOTFS_DIR}/usr/local/bin/"
     cat > "${d}/networking" << UNIT
 type = scripted
-command = /bin/toybox sh -c "/bin/toybox ifconfig lo 127.0.0.1 up; /bin/toybox ifconfig eth0 up; /usr/sbin/sdhcp ${resolv_flag} eth0 &"
+command = /bin/toybox sh -c "/bin/toybox ifconfig lo 127.0.0.1 up; /bin/toybox ifconfig eth0 up; /bin/busybox sh /usr/local/bin/start-sdhcp.sh eth0 ${resolv_flag} &"
 restart = no
 depends-on = mount-filesystems
 UNIT

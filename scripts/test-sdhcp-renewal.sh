@@ -19,6 +19,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 echo "sdhcp test evidence: ${out}"
 cp "${ROOT}/scripts/lib/sdhcp-option51.patch" "${out}/"
+cp "${ROOT}/system/backends/appliance/scripts/start-sdhcp.sh" "${out}/"
 cat > "${out}/Dockerfile" <<'DOCKERFILE'
 FROM alpine:3.21
 RUN apk add --no-cache gcc musl-dev make curl tar patch dnsmasq iproute2 tcpdump python3
@@ -74,9 +75,8 @@ ip -n client link set lo up
 ip -n server addr add 192.0.2.1/24 dev server0
 ip -n server link set server0 up
 ip -n client link set client0 up
-# The orb inherits loose reverse-path filtering on new interfaces. Before
-# DHCP creates a route it drops offers; disable it only in this client netns.
-ip netns exec client sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.client0.rp_filter=0
+# Match the appliance kernel policy even before there is a lease.
+ip netns exec client sysctl -qw net.ipv4.conf.all.rp_filter=2
 ip netns exec server tcpdump -U -i server0 -w /evidence/renewal.pcap 'udp port 67 or udp port 68' > /evidence/tcpdump.log 2>&1 &
 capture=$!
 ip netns exec server dnsmasq --keep-in-foreground --conf-file=/dev/null --user=root \
@@ -93,7 +93,10 @@ HOOK
 chmod 755 /evidence/lease-hook
 sleep 1
 kill -0 "${capture}" "${server}"
-ip netns exec client /test/sdhcp-0.1/sdhcp -d -e /evidence/lease-hook client0 > /evidence/sdhcp.log 2>&1 &
+ln -s /test/sdhcp-0.1/sdhcp /usr/sbin/sdhcp
+ip netns exec client sh /evidence/start-sdhcp.sh client0 -d -e /evidence/lease-hook > /evidence/sdhcp.log 2>&1
+ip -n client route show default | grep -qx 'default via 192.0.2.1 dev client0 *'
+! ip -n client route show default | grep -q 'metric 32760' || exit 1
 # Observe the real half-lease renewal without accelerating the clock.
 count=0
 while [ "${count}" -lt 150 ]; do

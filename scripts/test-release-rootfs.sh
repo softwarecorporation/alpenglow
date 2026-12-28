@@ -96,7 +96,8 @@ grep -q 'waits-for = networking' "${lean}/chronyd" || fail "potato: chronyd must
 for svc in dropbear dnsmasq; do
   grep -qx 'waits-for = networking' "${lean}/${svc}" || fail "${svc}: missing DHCP ordering edge"
 done
-grep -q '/usr/sbin/sdhcp -d eth0 &' "${lean}/networking" || fail "potato: networking unit"
+grep -q '/usr/local/bin/start-sdhcp.sh eth0 -d &' "${lean}/networking" || fail "potato: networking unit"
+[ -s "${tmp}/potato/rootfs/usr/local/bin/start-sdhcp.sh" ] || fail "potato: missing DHCP launcher"
 grep -q 'mount-state.sh' "${lean}/state-mount" || fail "potato: state-mount unit"
 grep -qx 'nameserver 127.0.0.1' "${tmp}/potato/rootfs/etc/resolv.conf" || fail "potato: resolver"
 grep -q '^chrony:' "${tmp}/potato/rootfs/etc/passwd" || fail "potato: chrony user"
