@@ -138,9 +138,9 @@ def check_renewal(path):
         return False
     first = acks[0]
     renewals = [event for event in events if event[1] == 3
-                and event[0] - first[0] >= 110
+                and 55 <= event[0] - first[0] < 120
                 and event[2] == socket.inet_aton("192.0.2.1") and event[3] == first[3]]
-    return any(ack[0] >= request[0] and ack[3] == request[3]
+    return any(request[0] <= ack[0] < first[0] + 120 and ack[3] == request[3]
                for request in renewals for ack in acks[1:])
 
 
@@ -256,15 +256,20 @@ def validate(image, work):
                     console.command(
                         "i=0; until /bin/busybox ifconfig eth0 | grep -q '192.0.2.20'; do "
                         "i=$((i+1)); [ \"$i\" -lt 30 ] || break; sleep 1; done; "
-                        "/bin/busybox ifconfig eth0 | grep -q '192.0.2.20' && "
+                        "/bin/busybox ifconfig eth0 | grep -q '192.0.2.20'",
+                        name + " DHCP address on eth0")
+                    console.command(
                         "/bin/busybox route -n | /bin/busybox awk '$1 == \"0.0.0.0\" && "
-                        "$2 == \"192.0.2.1\" {ok=1} END {exit !ok}' && "
-                        "/bin/busybox ping -c 1 -W 2 192.0.2.1 >/dev/null && "
-                        "grep -qx 'nameserver 127.0.0.1' /etc/resolv.conf && "
-                        "/bin/busybox nslookup alpenglow 127.0.0.1 >/dev/null 2>&1 && "
-                        "(for service in sdhcp dropbear chronyd dnsmasq; do "
-                        "/bin/busybox pidof \"$service\" >/dev/null || exit 1; done)",
-                        name + " automatic DHCP route, isolated reachability, local DNS and services")
+                        "$2 == \"192.0.2.1\" {ok=1} END {exit !ok}'", name + " DHCP default route")
+                    console.command("/bin/busybox ping -c 1 -W 2 192.0.2.1 >/dev/null",
+                                    name + " isolated gateway reachability")
+                    for service in ("sdhcp", "dropbear", "chronyd", "dnsmasq"):
+                        console.command("/bin/busybox pidof " + service + " >/dev/null",
+                                        name + " running " + service)
+                    console.command("grep -qx 'nameserver 127.0.0.1' /etc/resolv.conf",
+                                    name + " local resolver configuration")
+                    console.command("/bin/busybox nslookup alpenglow 127.0.0.1 >/dev/null 2>&1",
+                                    name + " local DNS lookup")
                     with socket.create_connection(("192.0.2.20", 22), timeout=10) as ssh:
                         require(ssh.recv(255).startswith(b"SSH-2.0-"), "missing SSH server greeting")
                     if boot == 0:
@@ -275,9 +280,9 @@ def validate(image, work):
                         while time.monotonic() < deadline and not check_renewal(pcap):
                             require(server.poll() is None and capture.poll() is None, "DHCP server/capture stopped")
                             time.sleep(1)
-                        require(check_renewal(pcap), name + " missing four-byte unicast DHCP renewal/ACK after real lease interval")
+                        require(check_renewal(pcap), name + " missing four-byte unicast DHCP renewal/ACK before expiry")
                         print(name + ": PASS initial login, writable state/home/Oil, DHCP address/route, local DNS, "
-                              "SSH greeting, service processes and real 120-second DHCP renewal/ACK", flush=True)
+                              "SSH greeting, service processes and renewal before 120-second lease expiry", flush=True)
                         console.send("/bin/busybox sync; /bin/busybox reboot -f")
                         require(proc.wait(timeout=120) == 0, name + " guest reboot failed")
                     else:

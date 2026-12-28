@@ -8,14 +8,8 @@ otherwise loses the pre-fork alarm and never sends its renewal REQUEST.
 
 --- a/sdhcp.c
 +++ b/sdhcp.c
-@@ -7,6 +7,7 @@
- #include <poll.h>
- #include <errno.h>
- #include <fcntl.h>
+@@ -9,0 +10 @@
 +#include <stdint.h>
- #include <stdio.h>
- #include <stdlib.h>
- #include <string.h>
 @@ -96 +97 @@
 -static unsigned long t1;
 +static uint32_t t1;
@@ -27,6 +21,60 @@ otherwise loses the pre-fork alarm and never sends its renewal REQUEST.
 +hnoptput(unsigned char *p, int opt, uint32_t data, size_t len)
 @@ -336 +336,0 @@
 -	alarm(t1);
-@@ -394,0 +395,2 @@
+@@ -341,0 +342,2 @@
++	int daemonized = 0;
++	uint32_t renew, rebind;
+@@ -371,0 +374 @@
++		alarm(4);
+@@ -388 +390,0 @@
+-		acceptlease();
+@@ -389,0 +392,2 @@
++	default:
++		goto Init;
+@@ -392,11 +396,12 @@
+-	fputs("Congrats! You should be on the 'net.\n", stdout);
+-	if(fork())
+-		exit(EXIT_SUCCESS);
+-	switch (dhcprecv()) {
+-	case DHCPoffer:
+-	case DHCPack:
+-	case DHCPnak:
+-		goto Bound; /* discard offer, ACK or NAK */
+-	case Timeout:
+-		dhcpsend(DHCPrequest, Unicast);
+-		goto Renewing;
++	alarm(0);
++	t1 = 0;
++	optget(&bp, &t1, ODlease, sizeof t1);
++	t1 = ntohl(t1);
++	if(t1 < 3)
++		goto Init;
++	acceptlease();
++	if(!daemonized) {
++		fputs("Congrats! You should be on the 'net.\n", stdout);
++		if(fork())
++			exit(EXIT_SUCCESS);
++		daemonized = 1;
+@@ -403,0 +409,8 @@
 +	/* fork clears the child's alarm; start the lease timer in the child. */
-+	alarm(t1);
++	renew = t1 / 2;
++	rebind = t1 - (t1 / 8 ? t1 / 8 : 1);
++	alarm(renew);
++	while(dhcprecv() != Timeout)
++		; /* discard unsolicited packets without restarting the timer */
++	dhcpsend(DHCPrequest, Unicast);
++	alarm(rebind - renew);
+@@ -407 +419,0 @@
+-		acceptlease();
+@@ -412,0 +425 @@
++		alarm(t1 - rebind);
+@@ -413,0 +427,2 @@
++	default:
++		goto Renewing;
+@@ -416,0 +432 @@
++	case Timeout:
+@@ -420 +435,0 @@
+-		acceptlease();
+@@ -421,0 +437,2 @@
++	default:
++		goto Rebinding;

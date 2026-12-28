@@ -1,6 +1,6 @@
 #!/bin/sh
 # Real x86_64 musl sdhcp + dnsmasq renewal, never on the host network.
-# Needs privileged Docker; takes about 120 seconds plus image preparation.
+# Needs privileged Docker; takes about 60 seconds plus image preparation.
 # Usage: DOCKER='sudo -n docker' sh scripts/test-sdhcp-renewal.sh
 # Evidence stays under .amp/in/orb-backup; the disposable image/container is removed.
 set -eu
@@ -94,8 +94,7 @@ chmod 755 /evidence/lease-hook
 sleep 1
 kill -0 "${capture}" "${server}"
 ip netns exec client /test/sdhcp-0.1/sdhcp -d -e /evidence/lease-hook client0 > /evidence/sdhcp.log 2>&1 &
-# sdhcp 0.1 renews at the full lease duration. Do not accelerate its clock
-# or change its state machine: observe the actual 120-second renewal.
+# Observe the real half-lease renewal without accelerating the clock.
 count=0
 while [ "${count}" -lt 150 ]; do
   # Wait for libpcap to flush the renewal too, not just the client hook.
@@ -163,14 +162,16 @@ while offset < len(data):
         print(f"t={timestamp:.6f} type={message} destination={destination} xid={xid.hex()} "
               f"option51.length={len(lease)} value={int.from_bytes(lease, 'big')}")
         assert len(lease) == 4, "REQUEST/ACK must carry four-byte option51"
+        assert int.from_bytes(lease, 'big') == 120, "unexpected lease duration"
 acks = [event for event in events if event[1] == 5]
 assert acks, "no initial ACK"
 first = acks[0]
-renewals = [event for event in events if event[1] == 3 and event[0] - first[0] >= 110
+renewals = [event for event in events if event[1] == 3 and 55 <= event[0] - first[0] < 120
             and event[3] == "192.0.2.1" and event[4] == first[4]]
 assert renewals, "no real unicast renewal REQUEST after initial lease"
 renewal = renewals[0]
-assert any(event[0] >= renewal[0] and event[4] == renewal[4] for event in acks[1:]), "no renewal ACK"
+assert any(renewal[0] <= event[0] < first[0] + 120 and event[4] == renewal[4]
+           for event in acks[1:]), "no renewal ACK before expiry"
 print(f"PASS: four-byte option51 in unicast renewal REQUEST and matching ACK, "
       f"{renewal[0] - first[0]:.3f}s after initial ACK")
 PY
