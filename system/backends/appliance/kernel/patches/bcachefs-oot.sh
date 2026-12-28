@@ -39,6 +39,15 @@ tar -xzf "${tarball}" -C "${work}"
 src="${work}/bcachefs-tools-${VERSION}"
 
 cp -R "${src}/fs" "${KSRC}/fs/bcachefs"
+# Linux 7.4 made mount ID maps read-only throughout the VFS. Match the
+# kernel headers for both callbacks and the helpers they pass the map to.
+if grep -q 'vfs_getxattr(const struct mnt_idmap' "${KSRC}/include/linux/xattr.h"; then
+  for file in fs/acl.c fs/acl.h fs/xattr.c vfs/fs.c vfs/fs.h vfs/io.c vfs/io.h vfs/ioctl.c; do
+    path="${KSRC}/fs/bcachefs/${file}"
+    sed 's/struct mnt_idmap/const struct mnt_idmap/g' "${path}" > "${path}.new"
+    mv "${path}.new" "${path}"
+  done
+fi
 cp "${src}/dkms/module-version.c" "${KSRC}/fs/bcachefs/module-version.c"
 printf '#define bcachefs_version "v%s"\n' "${VERSION}" > "${KSRC}/fs/bcachefs/version.h"
 # C-only build: alpenglow kernels have CONFIG_RUST=n and no bindgen in the
