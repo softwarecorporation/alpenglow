@@ -437,8 +437,10 @@ fn process_file<R: std::io::Read>(
     dest: &Path,
     files: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    entry.unpack(dest)?;
-    std::fs::File::open(dest)?.sync_all()?;
+    let tar::Unpacked::File(file) = entry.unpack(dest)? else {
+        return Err(OilError::Install(format!("expected file at {dest:?}")));
+    };
+    file.sync_all()?;
     files.push(dest.to_path_buf());
     Ok(())
 }
@@ -707,6 +709,24 @@ mod tests {
         let invalid_tar_data = b"not a valid tar file";
         let result = untar(invalid_tar_data, dir.path());
         assert!(result.is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_syncs_files_without_requiring_read_permission() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir()?;
+        for mode in [0o111, 0o000] {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(mode);
+            builder.append_data(&mut header, format!("file-{mode}"), &b"x"[..])?;
+            let (files, _) = untar(&builder.into_inner()?, dir.path())?;
+            assert_eq!(files[0].metadata()?.permissions().mode() & 0o777, mode);
+        }
         Ok(())
     }
 

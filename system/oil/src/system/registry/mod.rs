@@ -19,10 +19,10 @@ pub struct PackageMetadata {
 }
 
 impl PackageMetadata {
-    fn satisfies_dependency(&self, dependency: &str, installed_version: &str) -> bool {
+    fn satisfies_dependency(&self, dependency: &str) -> bool {
         let name = parse_dep_name(dependency);
         let constraint = dependency.trim()[name.len()..].trim();
-        if self.name == name && version::satisfies(installed_version, constraint) {
+        if self.name == name && version::satisfies(&self.version, constraint) {
             return true;
         }
         self.provides.iter().any(|provided| {
@@ -32,13 +32,9 @@ impl PackageMetadata {
             if constraint.is_empty() {
                 return true;
             }
-            // The index describes this version's provides, not an older installed version's.
-            installed_version == self.version
-                && provided[name.len()..]
-                    .strip_prefix('=')
-                    .is_some_and(|provided_version| {
-                        version::satisfies(provided_version, constraint)
-                    })
+            provided[name.len()..]
+                .strip_prefix('=')
+                .is_some_and(|provided_version| version::satisfies(provided_version, constraint))
         })
     }
 }
@@ -47,6 +43,28 @@ pub struct PackageIndex<'a> {
     pub packages: &'a [PackageMetadata],
     name_index: HashMap<&'a str, usize>,
     provides_index: HashMap<&'a str, usize>,
+}
+
+#[derive(Clone)]
+enum Step<'a, 'r> {
+    Require(&'r str),
+    Finish(&'a PackageMetadata),
+}
+
+#[derive(Clone)]
+struct Plan<'a, 'r> {
+    pending: Vec<Step<'a, 'r>>,
+    visiting: HashSet<&'a str>,
+    order: Vec<&'a PackageMetadata>,
+}
+
+impl<'a: 'r, 'r> Plan<'a, 'r> {
+    fn select(&mut self, pkg: &'a PackageMetadata) {
+        self.visiting.insert(&pkg.name);
+        self.pending.push(Step::Finish(pkg));
+        self.pending
+            .extend(pkg.depends.iter().rev().map(|dep| Step::Require(dep)));
+    }
 }
 
 impl<'a> PackageIndex<'a> {
@@ -86,95 +104,112 @@ impl<'a> PackageIndex<'a> {
         roots: &[String],
         skip: F,
     ) -> Result<Vec<&'a PackageMetadata>> {
-        let mut order = Vec::new();
-        let mut visiting = HashSet::new();
-        let mut scheduled = HashSet::new();
+        // The index describes this version's provides, not an older installed version's.
+        let installed: Vec<_> = self
+            .packages
+            .iter()
+            .filter(|pkg| skip(&pkg.name) == Some(pkg.version.as_str()))
+            .collect();
+        let plan = Plan {
+            pending: roots.iter().rev().map(|root| Step::Require(root)).collect(),
+            visiting: HashSet::new(),
+            order: Vec::new(),
+        };
+        self.resolve_plan(roots, skip, &installed, plan)
+    }
 
-        for root in roots {
-            self.visit_install_deps(root, skip, &mut visiting, &mut scheduled, &mut order)?;
+    fn resolve_plan<'r, 's, F: Fn(&str) -> Option<&'s str> + Copy>(
+        &self,
+        roots: &'r [String],
+        skip: F,
+        installed: &[&PackageMetadata],
+        mut plan: Plan<'a, 'r>,
+    ) -> Result<Vec<&'a PackageMetadata>>
+    where
+        'a: 'r,
+    {
+        let satisfies = |dependency: &str, order: &[&PackageMetadata]| {
+            let name = parse_dep_name(dependency);
+            let constraint = dependency.trim()[name.len()..].trim();
+            let replaced = |name: &str| order.iter().any(|pkg| pkg.name == name);
+            order.iter().any(|pkg| pkg.satisfies_dependency(dependency))
+                || (!replaced(name)
+                    && skip(name).is_some_and(|v| version::satisfies(v, constraint)))
+                || installed
+                    .iter()
+                    .any(|pkg| pkg.satisfies_dependency(dependency) && !replaced(&pkg.name))
+        };
+        while let Some(step) = plan.pending.pop() {
+            let dependency = match step {
+                Step::Finish(pkg) => {
+                    plan.visiting.remove(pkg.name.as_str());
+                    plan.order.push(pkg);
+                    continue;
+                }
+                Step::Require(dep) => dep,
+            };
+            let name = parse_dep_name(dependency);
+            if name.is_empty() || satisfies(dependency, &plan.order) {
+                continue;
+            }
+            let mut candidates = self
+                .packages
+                .iter()
+                .filter(|pkg| pkg.name == name)
+                .chain(self.packages.iter().filter(|pkg| pkg.name != name))
+                .filter(|pkg| pkg.satisfies_dependency(dependency))
+                .peekable();
+            let mut error = OilError::FormulaNotFound(dependency.to_string());
+            loop {
+                let Some(pkg) = candidates.next() else {
+                    return Err(error);
+                };
+                if plan.visiting.contains(pkg.name.as_str()) {
+                    error =
+                        OilError::Install(format!("circular dependency involving {}", pkg.name));
+                    continue;
+                }
+                if plan.order.iter().any(|selected| selected.name == pkg.name) {
+                    error = OilError::Install(format!("conflicting dependency {dependency}"));
+                    continue;
+                }
+                if candidates.peek().is_none() {
+                    plan.select(pkg);
+                    break;
+                }
+                // Only fork at a choice. A later constraint can invalidate this version
+                // and all dependencies pulled in exclusively by it.
+                let mut branch = plan.clone();
+                branch.select(pkg);
+                match self.resolve_plan(roots, skip, installed, branch) {
+                    Ok(order) => return Ok(order),
+                    Err(err) => error = err,
+                }
+            }
         }
-
+        let order = plan.order;
+        // Protect intact dependents without blocking unrelated pre-existing breakage.
+        let replacing = order.iter().any(|pkg| skip(&pkg.name).is_some());
+        let retained_dependencies = installed
+            .iter()
+            .filter(|pkg| replacing && !order.iter().any(|new| new.name == pkg.name))
+            .flat_map(|pkg| &pkg.depends)
+            .filter(|dep| satisfies(dep, &[]));
         for dependency in roots
             .iter()
             .chain(order.iter().flat_map(|pkg| &pkg.depends))
+            .chain(retained_dependencies)
         {
             if parse_dep_name(dependency).is_empty() {
                 continue;
             }
-            let installed = |name: &str| skip(name).filter(|_| !scheduled.contains(name));
-            if !order
-                .iter()
-                .any(|pkg| pkg.satisfies_dependency(dependency, &pkg.version))
-                && !self.installed_satisfies(dependency, installed)
-            {
+            if !satisfies(dependency, &order) {
                 return Err(OilError::Install(format!(
                     "conflicting dependency {dependency}"
                 )));
             }
         }
         Ok(order)
-    }
-
-    fn installed_satisfies<'s, F: Fn(&str) -> Option<&'s str>>(
-        &self,
-        dependency: &str,
-        installed: F,
-    ) -> bool {
-        let name = parse_dep_name(dependency);
-        let constraint = dependency.trim()[name.len()..].trim();
-        installed(name).is_some_and(|version| version::satisfies(version, constraint))
-            || self.packages.iter().any(|pkg| {
-                installed(&pkg.name)
-                    .is_some_and(|version| pkg.satisfies_dependency(dependency, version))
-            })
-    }
-
-    fn visit_install_deps<'s, F: Fn(&str) -> Option<&'s str> + Copy>(
-        &self,
-        dependency: &str,
-        skip: F,
-        visiting: &mut HashSet<&'a str>,
-        scheduled: &mut HashSet<&'a str>,
-        order: &mut Vec<&'a PackageMetadata>,
-    ) -> Result<()> {
-        let name = parse_dep_name(dependency);
-        if self.installed_satisfies(dependency, skip) {
-            return Ok(());
-        }
-
-        let pkg = self
-            .packages
-            .iter()
-            .filter(|pkg| pkg.name == name)
-            .chain(self.packages.iter().filter(|pkg| pkg.name != name))
-            .find(|pkg| pkg.satisfies_dependency(dependency, &pkg.version))
-            .ok_or_else(|| OilError::FormulaNotFound(dependency.to_string()))?;
-
-        if scheduled.contains(pkg.name.as_str()) {
-            return Ok(());
-        }
-
-        if visiting.contains(pkg.name.as_str()) {
-            return Err(OilError::Install(format!(
-                "circular dependency involving {}",
-                pkg.name
-            )));
-        }
-
-        visiting.insert(pkg.name.as_str());
-
-        for dep in &pkg.depends {
-            let dep_name = parse_dep_name(dep);
-            if dep_name.is_empty() {
-                continue;
-            }
-            self.visit_install_deps(dep, skip, visiting, scheduled, order)?;
-        }
-
-        visiting.remove(pkg.name.as_str());
-        scheduled.insert(pkg.name.as_str());
-        order.push(pkg);
-        Ok(())
     }
 }
 
@@ -536,6 +571,67 @@ mod tests {
             .expect("resolve order");
         let names: Vec<&str> = order.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["libshared", "app1", "app2"]);
+    }
+
+    #[test]
+    fn reconsiders_versions_and_discards_their_transitive_dependencies() {
+        let mut newer = sample_pkg("runtime", vec!["current-lib".into()]);
+        newer.version = "2".into();
+        let packages = [
+            sample_pkg("app", vec!["runtime>=1".into(), "runtime>=2".into()]),
+            sample_pkg("runtime", vec!["old-lib".into()]),
+            newer,
+            sample_pkg("old-lib", vec![]),
+            sample_pkg("current-lib", vec![]),
+        ];
+        let order = PackageIndex::new(&packages)
+            .resolve_install_order(&["app".into()], |_| None)
+            .unwrap();
+        assert_eq!(
+            order
+                .iter()
+                .map(|pkg| pkg.name.as_str())
+                .collect::<Vec<_>>(),
+            ["current-lib", "runtime", "app"]
+        );
+        assert_eq!(order[1].version, "2");
+    }
+
+    #[test]
+    fn protects_installed_dependents_only_for_their_indexed_version() {
+        let mut newer = sample_pkg("runtime", vec![]);
+        newer.version = "2".into();
+        let packages = [
+            sample_pkg("old-app", vec!["runtime<2".into()]),
+            sample_pkg("app", vec!["runtime>=2".into()]),
+            newer,
+        ];
+        let index = PackageIndex::new(&packages);
+        for (version, expected) in [("1.0.0", false), ("1.1", true)] {
+            let order = index.resolve_install_order(&["app".into()], |name| match name {
+                "old-app" => Some(version),
+                "runtime" => Some("1"),
+                _ => None,
+            });
+            assert_eq!(order.is_ok(), expected);
+        }
+    }
+
+    #[test]
+    fn unversioned_provide_requires_matching_installed_metadata() {
+        let mut provider = sample_pkg("libfoo", vec![]);
+        provider.version = "2".into();
+        provider.provides = vec!["so:libfoo.so.2".into()];
+        let packages = [sample_pkg("app", vec!["so:libfoo.so.2".into()]), provider];
+        let index = PackageIndex::new(&packages);
+        for (version, first) in [("1", "libfoo"), ("2", "app")] {
+            let order = index
+                .resolve_install_order(&["app".into()], |name| {
+                    (name == "libfoo").then_some(version)
+                })
+                .unwrap();
+            assert_eq!(order[0].name, first);
+        }
     }
 
     #[test]

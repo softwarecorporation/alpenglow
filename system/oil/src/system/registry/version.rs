@@ -25,7 +25,7 @@ pub(super) fn satisfies(version: &str, constraint: &str) -> bool {
             .iter()
             .zip(&required)
             .take_while(|(a, b)| a.0 == b.0)
-            .all(|(a, b)| a.1 == b.1);
+            .all(|(a, b)| a == b);
     }
     let ordering = compare(&actual, &required);
     match op {
@@ -47,7 +47,8 @@ enum Kind {
     Revision,
 }
 
-type Token = (Kind, i64);
+// Zero-prefixed dotted numbers sort before positive integers, then by their text.
+type Token<'a> = (Kind, i64, &'a str);
 
 fn number<'a>(rest: &mut &'a str) -> Option<(&'a str, i64)> {
     let end = rest
@@ -59,8 +60,8 @@ fn number<'a>(rest: &mut &'a str) -> Option<(&'a str, i64)> {
     Some((digits, value))
 }
 
-fn tokens(mut rest: &str) -> Option<Vec<Token>> {
-    let mut parts = vec![(Kind::Number, number(&mut rest)?.1)];
+fn tokens(mut rest: &str) -> Option<Vec<Token<'_>>> {
+    let mut parts = vec![(Kind::Number, number(&mut rest)?.1, "")];
     let mut after_letter = false;
     loop {
         if !after_letter && rest.starts_with('.') {
@@ -68,16 +69,16 @@ fn tokens(mut rest: &str) -> Option<Vec<Token>> {
             let (digits, value) = number(&mut rest)?;
             // Dotted components starting with zero sort as fractional components.
             if digits.starts_with('0') {
-                let zeros = digits.bytes().take_while(|b| *b == b'0').count();
-                parts.push((Kind::Number, 1 - i64::try_from(zeros).ok()?));
+                parts.push((Kind::Number, 0, digits));
+            } else {
+                parts.push((Kind::Number, value, ""));
             }
-            parts.push((Kind::Number, value));
         } else if !after_letter && rest.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
-            parts.push((Kind::Letter, i64::from(rest.as_bytes()[0])));
+            parts.push((Kind::Letter, i64::from(rest.as_bytes()[0]), ""));
             rest = &rest[1..];
             after_letter = true;
         } else if after_letter && rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            parts.push((Kind::Number, number(&mut rest)?.1));
+            parts.push((Kind::Number, number(&mut rest)?.1, ""));
             after_letter = false;
         } else {
             break;
@@ -100,15 +101,15 @@ fn tokens(mut rest: &str) -> Option<Vec<Token>> {
             "p" => 4,
             _ => return None,
         };
-        parts.push((Kind::Suffix, rank));
+        parts.push((Kind::Suffix, rank, ""));
         rest = &rest[end..];
         if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            parts.push((Kind::SuffixNumber, number(&mut rest)?.1));
+            parts.push((Kind::SuffixNumber, number(&mut rest)?.1, ""));
         }
     }
     if let Some(next) = rest.strip_prefix("-r") {
         rest = next;
-        parts.push((Kind::Revision, number(&mut rest)?.1));
+        parts.push((Kind::Revision, number(&mut rest)?.1, ""));
     }
     rest.is_empty().then_some(parts)
 }
@@ -122,9 +123,9 @@ fn compare(actual: &[Token], required: &[Token]) -> Ordering {
     let actual = &actual[common..];
     let required = &required[common..];
     match (actual.first(), required.first()) {
-        (Some(a), Some(b)) if a.0 == b.0 => a.1.cmp(&b.1),
-        (Some((Kind::Suffix, rank)), _) if *rank < 0 => Ordering::Less,
-        (_, Some((Kind::Suffix, rank))) if *rank < 0 => Ordering::Greater,
+        (Some(a), Some(b)) if a.0 == b.0 => a.cmp(b),
+        (Some((Kind::Suffix, rank, _)), _) if *rank < 0 => Ordering::Less,
+        (_, Some((Kind::Suffix, rank, _))) if *rank < 0 => Ordering::Greater,
         (Some(a), Some(b)) => b.0.cmp(&a.0),
         (Some(_), None) => Ordering::Greater,
         (None, Some(_)) => Ordering::Less,
@@ -159,6 +160,9 @@ mod tests {
             ("2.0-r0", ">2.0", true),
             ("2.01", "<2.1", true),
             ("2.001", "<2.01", true),
+            ("2.010", "<2.02", true),
+            ("2.02", ">2.010", true),
+            ("2.10", ">2.2", true),
             ("2.0.3-r1", "~2.0", true),
             ("2.0.3-r1", "=~2.0", true),
             ("2.01", "~2.0", false),

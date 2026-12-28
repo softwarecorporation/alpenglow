@@ -173,7 +173,9 @@ Alpenglow has one root model:
 
 **Immutable rootfs** — boot from initramfs, load the OS into RAM, and keep state on a persistent bcachefs partition. `/home`, browser profiles, package state, logs, and caches bind from `/state`; the system image stays immutable. Target: potato, desktop, and internet builds; `fast` boots diskless with no optional `/state` features.
 
-**Packages** — `oil install` puts packages under `/opt/oil`, which images bind from `/state/oil`, so installs (and Oil's database) survive reboots and are covered by `/state` snapshots. `oil system sync` reinstalls any recorded package whose files are missing. Packages are verified against Alpine's signing keys; `OIL_INSECURE_NO_VERIFY=1` is only for unsigned local packages.
+**Packages** — `oil install` puts packages under `/opt/oil`, which images bind from `/state/oil`, so installs (and Oil's database) survive reboots and are covered by `/state` snapshots. `oil system sync` repairs missing files and interrupted installs using the recorded package version. If the index no longer carries that version, sync reports the failure instead of upgrading. Packages are verified against Alpine's signing keys; `OIL_INSECURE_NO_VERIFY=1` is only for unsigned local packages.
+
+**Upgrading Oil** — If you still have `~/.oil/installed.json` and no inventory under `/opt/oil`, review a trusted copy and remove entries for other destinations. Run `oil system import-inventory FILE` on that copy, then `oil system sync`. The import requires a file owned by the inventory owner with no group or other write access. It discards old paths, marks packages for repair, and refuses to overwrite an existing inventory.
 
 **First boot** — root ships locked. The first console login sets its password, kept on `/state`. SSH (dropbear) is key-only. On potato and internet, add keys to `/root/.ssh/authorized_keys`; it and the host keys live on `/state` once it is mounted; the desktop image refuses root over SSH and reads `~/.ssh` instead.
 

@@ -111,6 +111,8 @@ enum SystemCommands {
         #[arg(long)]
         prefix: Option<PathBuf>,
     },
+    /// Adopt a trusted, reviewed copy of the old ~/.oil/installed.json for this root only
+    ImportInventory { file: PathBuf },
 }
 
 #[cfg(feature = "wax")]
@@ -331,6 +333,11 @@ fn run_system(command: SystemCommands) -> Result<()> {
             dry_run,
         } => run_system_add(packages, prefix, dry_run),
         SystemCommands::Sync { prefix } => run_system_sync(prefix),
+        SystemCommands::ImportInventory { file } => {
+            install::InstallState::import_inventory(&install::package_root()?, &file)?;
+            println!("Inventory imported; run oil system sync to verify and reinstall packages");
+            Ok(())
+        }
     }
 }
 
@@ -383,17 +390,23 @@ fn select_sync_package<'a>(
     state: &install::InstallState,
     root: &Path,
 ) -> Result<&'a system::registry::PackageMetadata> {
-    let pkg = index
-        .find(name)
+    let recorded = state
+        .get(name)
         .ok_or_else(|| error::OilError::FormulaNotFound(name.to_string()))?;
+    let pkg = index
+        .packages
+        .iter()
+        .find(|pkg| pkg.name == name && pkg.version == recorded.version)
+        .ok_or_else(|| error::OilError::FormulaNotFound(format!("{name}={}", recorded.version)))?;
     let broken = state.broken_packages(root);
-    let order = index.resolve_install_order(&[name.to_string()], |dependency| {
+    // Resolving `name` could skip this package entirely via a virtual provider.
+    let order = index.resolve_install_order(&pkg.depends, |dependency| {
         state
             .get(dependency)
             .filter(|_| dependency != name && !broken.iter().any(|broken| broken == dependency))
             .map(|pkg| pkg.version.as_str())
     })?;
-    if order.iter().any(|dependency| dependency.name != pkg.name) {
+    if !order.is_empty() {
         return Err(error::OilError::Install(format!(
             "{name} has unsatisfied dependencies; install or upgrade them before sync"
         )));
@@ -566,8 +579,14 @@ fn run_install(packages: Vec<String>, dry_run: bool) -> Result<()> {
         install::InstallState::at_locked(&install::package_root()?)?
     };
     let mut pending = Vec::new();
+    let broken = state.broken_packages(&install::package_root()?);
 
     for name in packages {
+        if broken.contains(&name) {
+            return Err(error::OilError::Install(format!(
+                "{name} needs repair; run oil system sync"
+            )));
+        }
         if let Some(pkg) = state.get(&name) {
             println!("{} {} already installed", pkg.name, pkg.version);
         } else {
@@ -581,7 +600,6 @@ fn run_install(packages: Vec<String>, dry_run: bool) -> Result<()> {
 
     let registry_packages = load_registry()?;
     let index = PackageIndex::new(&registry_packages);
-    let broken = state.broken_packages(&install::package_root()?);
     let order = index.resolve_install_order(&pending, |name| {
         state
             .get(name)
@@ -603,14 +621,9 @@ fn run_install(packages: Vec<String>, dry_run: bool) -> Result<()> {
             let dest = dest.as_ref().ok_or_else(|| {
                 error::OilError::Install("Installation destination not set".to_string())
             })?;
-            let files = install_package(pkg, dest)?;
-            state.mark_installed(&pkg.name, Some(pkg.version.as_str()));
-            state.set_files(&pkg.name, dest, &files);
+            install_recorded(&mut state, pkg, dest)?;
             println!("Installed {} {}", pkg.name, pkg.version);
         }
-    }
-    if !dry_run {
-        state.save()?;
     }
     Ok(())
 }
@@ -627,18 +640,9 @@ fn run_install_recipe(recipe_path: PathBuf, dry_run: bool) -> Result<()> {
         );
         return Ok(());
     }
-    let dest = util::security::validate_install_dest(&recipe.install_dest())?;
-    let root = install::package_root()?;
-    let mut state = install::InstallState::at_locked(&root)?;
+    let (dest, mut state) = recipe_destination(&recipe)?;
     util::snapshot::before_transaction("install");
-    let files = install_package(&pkg, &dest)?;
-    state.mark_installed(&pkg.name, Some(pkg.version.as_str()));
-    if dest == root {
-        state.set_files(&pkg.name, &root, &files);
-    } else {
-        state.set_files(&pkg.name, &root, &[]);
-    }
-    state.save()?;
+    install_recorded(&mut state, &pkg, &dest)?;
     println!(
         "Installed {} {} (recipe: {})",
         pkg.name,
@@ -646,6 +650,12 @@ fn run_install_recipe(recipe_path: PathBuf, dry_run: bool) -> Result<()> {
         recipe_path.display()
     );
     Ok(())
+}
+
+fn recipe_destination(recipe: &recipe::Recipe) -> Result<(PathBuf, install::InstallState)> {
+    let dest = util::security::resolve_install_dest(None, &recipe.install_dest())?;
+    let state = install::InstallState::at_locked(&dest)?;
+    Ok((dest, state))
 }
 
 fn run_uninstall(formulae: Vec<String>, all: bool) -> Result<()> {
@@ -675,15 +685,12 @@ fn run_reinstall(packages: Vec<String>, all: bool) -> Result<()> {
     util::snapshot::before_transaction("reinstall");
     for name in &names {
         if let Some(_pkg) = state.get(name) {
-            if let Some(latest) = index.find(name) {
-                let files = install_package(latest, &dest)?;
-                state.mark_installed(name, Some(latest.version.as_str()));
-                state.set_files(name, &dest, &files);
+            if let Some(latest) = index.find(name).filter(|pkg| pkg.name == *name) {
+                install_recorded(&mut state, latest, &dest)?;
                 println!("Reinstalled {name} {}", latest.version);
             }
         }
     }
-    state.save()?;
     Ok(())
 }
 
@@ -705,7 +712,7 @@ fn plan_upgrades<'a>(
                     continue;
                 }
                 if let Some(latest) = index.find(name) {
-                    if latest.version != current.version {
+                    if latest.name == *name && latest.version != current.version {
                         upgrades.push((name, current, latest));
                     }
                 }
@@ -717,7 +724,7 @@ fn plan_upgrades<'a>(
                 continue;
             }
             if let Some(latest) = index.find(name) {
-                if latest.version != current.version {
+                if latest.name == *name && latest.version != current.version {
                     upgrades.push((name, current, latest));
                 }
             }
@@ -764,17 +771,12 @@ fn run_upgrade(packages: Vec<String>, dry_run: bool) -> Result<()> {
             let dest = dest.as_ref().ok_or_else(|| {
                 error::OilError::Install("Installation destination not set".to_string())
             })?;
-            let files = install_package(latest, dest)?;
-            state.mark_installed(name, Some(latest.version.as_str()));
-            state.set_files(name, dest, &files);
+            install_recorded(&mut state, latest, dest)?;
             println!("Upgraded {name}: {} → {}", current.version, latest.version);
         }
     }
     if upgrades.is_empty() {
         println!("All packages are up to date");
-    }
-    if !dry_run {
-        state.save()?;
     }
     Ok(())
 }
@@ -898,6 +900,24 @@ fn run_tap(tap: Option<String>, action: Option<TapAction>) -> Result<()> {
 /// `dest` is already validated by the caller (resolve_install_dest or the
 /// recipe check), which also lets staged `--prefix` roots through.
 fn install_package(pkg: &system::registry::PackageMetadata, dest: &Path) -> Result<Vec<PathBuf>> {
+    let tmp = download_package(pkg)?;
+    eprintln!("Extracting {}...", pkg.name);
+    system::apk_extract::extract_tracked(tmp.path(), dest).map(|(files, _)| files)
+}
+
+fn install_recorded(
+    state: &mut install::InstallState,
+    pkg: &system::registry::PackageMetadata,
+    dest: &Path,
+) -> Result<()> {
+    let tmp = download_package(pkg)?;
+    state.record_extraction(&pkg.name, &pkg.version, dest, || {
+        eprintln!("Extracting {}...", pkg.name);
+        system::apk_extract::extract_tracked(tmp.path(), dest).map(|(files, _)| files)
+    })
+}
+
+fn download_package(pkg: &system::registry::PackageMetadata) -> Result<tempfile::NamedTempFile> {
     let url = &pkg.download_url;
     eprintln!("Downloading {} {}...", pkg.name, pkg.version);
 
@@ -945,13 +965,7 @@ fn install_package(pkg: &system::registry::PackageMetadata, dest: &Path) -> Resu
     tmp.flush()
         .map_err(|e| error::OilError::Install(format!("flush temp: {e}")))?;
 
-    eprintln!("Extracting {}...", pkg.name);
-
-    let result = system::apk_extract::extract_tracked(tmp.path(), dest);
-
-    let _ = std::fs::remove_file(tmp.path());
-
-    result.map(|(files, _)| files)
+    Ok(tmp)
 }
 
 #[cfg(test)]
@@ -1056,9 +1070,21 @@ mod tests {
         let mut uninstalled_provider = packages[1].clone();
         uninstalled_provider.name = "uninstalled-runtime".into();
         packages.insert(1, uninstalled_provider);
-        let index = PackageIndex::new(&packages);
+        let mut provider = packages[2].clone();
+        provider.name = "app-provider".into();
+        provider.provides = vec!["app".into()];
+        packages.push(provider);
         let mut state = install::InstallState::at(root.path())?;
         state.mark_installed("app", Some("1"));
+        state.mark_installed("app-provider", Some("1"));
+        let mut recorded = packages[0].clone();
+        recorded.version = "1".into();
+        packages[0].depends.clear();
+        // Neither a newer app nor the installed provider can substitute for app=1.
+        let index = PackageIndex::new(&packages);
+        assert!(select_sync_package(&index, "app", &state, root.path()).is_err());
+        packages.push(recorded);
+        let index = PackageIndex::new(&packages);
         assert!(select_sync_package(&index, "app", &state, root.path()).is_err());
         state.mark_installed("runtime", Some("1"));
         let file = root.path().join("runtime");
@@ -1067,7 +1093,7 @@ mod tests {
         std::fs::write(file, "intact")?;
         assert_eq!(
             select_sync_package(&index, "app", &state, root.path())?.version,
-            "2"
+            "1"
         );
         assert_eq!(state.get("app").unwrap().version, "1");
         state.set_files("app", root.path(), &[root.path().join("app")]);
@@ -1080,7 +1106,7 @@ mod tests {
         });
         assert!(outcome.failed.is_empty());
         assert!(state.broken_packages(root.path()).is_empty());
-        assert_eq!(state.get("app").unwrap().version, "2");
+        assert_eq!(state.get("app").unwrap().version, "1");
         state.save()?;
         assert!(install::InstallState::at(root.path())?.broken_packages(root.path()).is_empty());
         Ok(())
@@ -1092,7 +1118,7 @@ mod tests {
         let packages = vec![
             system::registry::PackageMetadata {
                 name: "app".into(),
-                version: "2".into(),
+                version: "1".into(),
                 description: String::new(),
                 download_url: String::new(),
                 sha256: None,
@@ -1153,6 +1179,32 @@ mod tests {
         assert!(contains_ignore_ascii_case("hello", b"")); // empty needle
         assert!(contains_ignore_ascii_case("", b"")); // empty both
         assert!(!contains_ignore_ascii_case("", b"hello")); // empty haystack
+    }
+
+    #[test]
+    fn recipe_inventory_belongs_to_its_destination() -> Result<()> {
+        let _home = IsolatedHome::new();
+        let _prefix = PrefixGuard(std::env::var_os("OIL_SYSTEM_PREFIX"));
+        let stage = tempfile::tempdir()?;
+        std::env::set_var("OIL_SYSTEM_PREFIX", stage.path());
+        let root = install::package_root()?;
+        let mut original = install::InstallState::new()?;
+        original.mark_installed("pkg", Some("1"));
+        original.set_files("pkg", &root, &[root.join("missing")]);
+        original.save()?;
+
+        let recipe = recipe::Recipe::parse(
+            "name: pkg\nversion: '2'\nsource:\n  url: https://example.invalid/pkg.apk\n",
+        )?;
+        let (dest, mut state) = recipe_destination(&recipe)?;
+        assert_eq!(dest, stage.path().join("usr/local"));
+        state.record_extraction(&recipe.name, &recipe.version, &dest, || {
+            Ok(vec![dest.join("tool")])
+        })?;
+        let saved = install::InstallState::at(&dest)?;
+        assert_eq!(saved.get("pkg").unwrap().files, ["tool"]);
+        assert_eq!(install::InstallState::new()?.get("pkg"), original.get("pkg"));
+        Ok(())
     }
 
     #[test]

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::error::Result;
+use crate::error::{OilError, Result};
 
 /// Where `oil install` puts packages. Images bind /state/oil here, so
 /// packages and the database below survive reboots and share /state snapshots.
@@ -46,7 +46,7 @@ impl InstallState {
     /// The database for packages installed under `root`.
     pub fn at(root: &Path) -> Result<Self> {
         let path = state_path_in(root);
-        let packages = if path.exists() {
+        let packages = if path.try_exists()? {
             let raw = std::fs::read_to_string(&path)?;
             serde_json::from_str(&raw).map_err(|e| {
                 crate::error::OilError::Install(format!(
@@ -55,6 +55,17 @@ impl InstallState {
                 ))
             })?
         } else {
+            if root == Path::new(PACKAGE_ROOT) {
+                if let Some(home) = std::env::var_os("HOME") {
+                    let legacy = PathBuf::from(home).join(".oil/installed.json");
+                    if legacy.try_exists()? {
+                        return Err(OilError::Install(format!(
+                            "legacy inventory {} found; review a trusted copy, remove records for other destinations, then run oil system import-inventory FILE (or move the old inventory aside to start fresh)",
+                            legacy.display()
+                        )));
+                    }
+                }
+            }
             HashMap::new()
         };
         Ok(Self {
@@ -66,6 +77,13 @@ impl InstallState {
 
     /// Serialize writers before loading their snapshot, through extraction and save.
     pub fn at_locked(root: &Path) -> Result<Self> {
+        let lock = Self::lock(root)?;
+        let mut state = Self::at(root)?;
+        state._lock = Some(lock);
+        Ok(state)
+    }
+
+    fn lock(root: &Path) -> Result<std::fs::File> {
         let directory = root.join("var/lib/oil");
         std::fs::create_dir_all(&directory)?;
         let lock = std::fs::OpenOptions::new()
@@ -75,9 +93,43 @@ impl InstallState {
             .truncate(false)
             .open(directory.join("installed.lock"))?;
         lock.lock()?;
-        let mut state = Self::at(root)?;
-        state._lock = Some(lock);
-        Ok(state)
+        // On first install, syncing installed.json's own parent alone would
+        // not persist the newly created var/lib/oil path back to the root.
+        if !state_path_in(root).try_exists()? {
+            for parent in directory.ancestors().skip(1).take(3) {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+        }
+        Ok(lock)
+    }
+
+    pub fn import_inventory(root: &Path, source: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let lock = Self::lock(root)?;
+        let path = state_path_in(root);
+        if path.try_exists()? {
+            return Err(OilError::Install("root inventory already exists".into()));
+        }
+        let file = std::fs::File::open(source)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != lock.metadata()?.uid() || meta.mode() & 0o022 != 0 {
+            return Err(OilError::Install("use a trusted copy owned by the inventory owner and not writable by group or others".into()));
+        }
+        let mut packages: HashMap<String, InstalledPackage> = serde_json::from_reader(file)?;
+        for (name, pkg) in &mut packages {
+            if name.is_empty() || name != &pkg.name || pkg.version.is_empty() {
+                return Err(OilError::Install("invalid legacy package identity".into()));
+            }
+            // Home inventories cannot attest to paths or completed writes in this root.
+            pkg.files.clear();
+            pkg.repair_pending = true;
+        }
+        Self {
+            packages,
+            path,
+            _lock: Some(lock),
+        }
+        .save()
     }
 
     pub fn load(&self) -> Result<HashMap<String, InstalledPackage>> {
@@ -124,6 +176,23 @@ impl InstallState {
         if let Some(pkg) = self.packages.get_mut(name) {
             pkg.repair_pending = true;
         }
+    }
+
+    pub fn record_extraction(
+        &mut self,
+        name: &str,
+        version: &str,
+        root: &Path,
+        extract: impl FnOnce() -> Result<Vec<PathBuf>>,
+    ) -> Result<()> {
+        // Roll forward to the intended version, even for an interrupted first install.
+        self.mark_installed(name, Some(version));
+        self.mark_repair_pending(name);
+        self.save()?;
+        let files = extract()?;
+        self.set_files(name, root, &files);
+        self.mark_installed(name, Some(version));
+        self.save()
     }
 
     /// Record the files an install wrote (absolute paths under `root`).
@@ -254,6 +323,64 @@ mod tests {
             .get("old")
             .is_none());
         assert!(std::fs::read_to_string(legacy.join("installed.json"))?.contains("old"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_handoff_requires_trusted_input_and_repair() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("opt/oil");
+        let legacy = dir.path().join("legacy.json");
+        std::fs::write(
+            &legacy,
+            r#"{"old":{"name":"old","version":"1","install_date":0,"pinned":true,"files":["/untrusted"]}}"#,
+        )?;
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o666))?;
+        assert!(InstallState::import_inventory(&root, &legacy).is_err());
+        assert!(!state_path_in(&root).exists());
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o600))?;
+        InstallState::import_inventory(&root, &legacy)?;
+        let state = InstallState::at(&root)?;
+        let old = state.get("old").unwrap();
+        assert_eq!(old.version, "1");
+        assert!(old.pinned && old.files.is_empty());
+        assert_eq!(state.broken_packages(&root), ["old"]);
+        assert!(InstallState::import_inventory(&root, &legacy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_writes_remain_pending_even_when_all_paths_exist() -> Result<()> {
+        for previous in [None, Some("1"), Some("2")] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let path = root.join("tool");
+            let mut state = InstallState::at_locked(root)?;
+            if let Some(version) = previous {
+                state.mark_installed("pkg", Some(version));
+                state.set_files("pkg", root, std::slice::from_ref(&path));
+                state.save()?;
+            }
+            let result = state.record_extraction("pkg", "2", root, || {
+                let on_disk = InstallState::at(root)?;
+                assert_eq!(on_disk.get("pkg").unwrap().version, "2");
+                assert!(on_disk.get("pkg").unwrap().repair_pending);
+                std::fs::write(&path, "partial")?;
+                Err(OilError::Install("interrupted".into()))
+            });
+            assert!(result.is_err());
+            drop(state);
+            let mut retry = InstallState::at_locked(root)?;
+            assert_eq!(retry.broken_packages(root), ["pkg"]);
+            retry.record_extraction("pkg", "2", root, || {
+                std::fs::write(&path, "complete")?;
+                Ok(vec![path])
+            })?;
+            let saved = InstallState::at(root)?;
+            assert!(saved.broken_packages(root).is_empty());
+            assert_eq!(saved.get("pkg").unwrap().files, ["tool"]);
+        }
         Ok(())
     }
 
