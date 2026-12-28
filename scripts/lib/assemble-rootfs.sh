@@ -257,14 +257,22 @@ state_mounted() { grep -q ' /state ' /proc/mounts; }
 # retaining the current image's other accounts. BusyBox follows this symlink
 # when atomically replacing shadow, including passwd and chpasswd updates.
 if state_mounted && [ "$(/bin/busybox readlink /etc/shadow 2>/dev/null)" != "${saved}" ]; then
+  # Authentication must not depend on being able to write to /state.
+  if [ -e "${saved}" ]; then
+    (
+      umask 077
+      /bin/busybox awk -F: '
+        FILENAME == ARGV[1] { if ($1 == "root" && $2 != "") { print; roots++ }; next }
+        $1 != "root" { print }
+        END { if (roots != 1) exit 1 }
+      ' "${saved}" /etc/shadow > /etc/shadow.new &&
+        chmod 600 /etc/shadow.new && mv /etc/shadow.new /etc/shadow
+    ) || { echo "Could not restore the saved root account." >&2; exit 1; }
+  fi
   (
     umask 077
     mkdir -p /state/etc && chmod 700 /state/etc || exit 1
-    if [ -s "${saved}" ]; then
-      { grep '^root:' "${saved}"; grep -v '^root:' /etc/shadow || true; } > "${saved}.new" || exit 1
-    else
-      cat /etc/shadow > "${saved}.new" || exit 1
-    fi
+    cat /etc/shadow > "${saved}.new" || exit 1
     chmod 600 "${saved}.new" && mv "${saved}.new" "${saved}" &&
       ln -sf "${saved}" /etc/shadow
   ) || echo "Could not persist the root password to /state; changes may last only until reboot." >&2

@@ -55,6 +55,8 @@ valid_image_path() {
 
 valid_state_path() {
   case "$1" in
+    PARTLABEL=|PARTLABEL=*[!a-zA-Z0-9._-]*) return 1 ;;
+    PARTLABEL=*) return 0 ;;
     LABEL=alpenglow-state|/dev/*) return 0 ;;
     *) return 1 ;;
   esac

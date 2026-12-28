@@ -111,12 +111,28 @@ for edition in potato fast desktop; do
 done
 # configure-rootfs.sh service users survive the serial-login passwd step.
 grep -q '^dnsmasq:' "${tmp}/desktop/rootfs/etc/passwd" || fail "desktop: service users dropped"
+awk -F: '$1=="audio" {audio=$3} $1=="dnsmasq" {dns=$3} END {exit !(audio && dns && audio!=dns)}' \
+  "${tmp}/desktop/rootfs/etc/group" || fail "desktop: dnsmasq shares the audio group"
 grep -q -- '-f /etc/chrony/chrony.conf' "${tmp}/desktop/rootfs/etc/dinit.d/chronyd" ||
   fail "desktop: chronyd must use the configured path"
 # The console waits for /state so the first password can be kept there.
 grep -qx 'waits-for = state-mount' "${lean}/shell-ttyS0" || fail "potato: console must wait for state-mount"
 grep -qx 'waits-for = state-mount' "${tmp}/desktop/rootfs/etc/dinit.d/shell-ttyS0" ||
   fail "desktop: console must wait for optional state-mount"
+# Run the generated restore step against a disposable root. Fail the first
+# persistence operation even when the test runs as root.
+(
+  cd "${tmp}/potato/rootfs"
+  mkdir -p state/etc
+  printf 'root:fixture:1:0:99:7:::\n' > state/etc/root-shadow
+  printf 'service:!:::::::\n' >> etc/shadow
+  sed -n '/^saved=/,/^fi$/p' usr/local/bin/alpenglow-login |
+    sed -e 's|/state/|state/|g' -e 's|/etc/shadow|etc/shadow|g' -e 's|/bin/busybox ||g' \
+        -e 's/^state_mounted().*/state_mounted() { return 0; }/' > restore.sh
+  mkdir() { return 1; }
+  . ./restore.sh
+  grep -q '^root:fixture:' etc/shadow && grep -q '^service:' etc/shadow || fail "read-only state lost credentials"
+)
 # A missing validation input is not an empty package list.
 for world in missing-world unreadable-world directory-world; do
   fixture="${tmp}/world-input/system/backends/appliance"
