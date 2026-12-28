@@ -127,21 +127,49 @@ def dhcp_events(path):
         if message in (3, 5):
             require(len(options.get(51, b"")) == 4, "DHCP REQUEST/ACK lease option is not four bytes")
             require(int.from_bytes(options[51], "big") == 120, "unexpected DHCP lease duration")
-        events.append((sec + usec / 1_000_000, message, ip[16:20], bootp[4:8]))
+            events.append((sec + usec / 1_000_000, message, ip[12:16], ip[16:20],
+                           bootp[4:8], bootp[28:34], bootp[10:12], bootp[12:16], bootp[16:20], options))
     return events
 
 
-def check_renewal(path):
-    events = dhcp_events(path)
-    acks = [event for event in events if event[1] == 5]
-    if not acks:
-        return False
-    first = acks[0]
-    renewals = [event for event in events if event[1] == 3
-                and 55 <= event[0] - first[0] < 120
-                and event[2] == socket.inet_aton("192.0.2.1") and event[3] == first[3]]
-    return any(request[0] <= ack[0] < first[0] + 120 and ack[3] == request[3]
-               for request in renewals for ack in acks[1:])
+def check_renewal(path, rebind=False):
+    client = socket.inet_aton("192.0.2.20")
+    server = socket.inet_aton("192.0.2.1")
+    broadcast = socket.inet_aton("255.255.255.255")
+    initial = transaction = acknowledged = None
+    renewed = rebound = False
+    for timestamp, message, src, dst, xid, mac, flags, ciaddr, yiaddr, options in dhcp_events(path):
+        if message == 3:
+            if acknowledged is not None:
+                # A broadcast-only socket misses the unicast ACK and falls through
+                # to T2 or fresh discovery, which can also run the lease hook.
+                require(timestamp >= acknowledged + 55, "client did not accept the unicast ACK")
+                break
+            if initial is None:
+                require(dst == broadcast and flags == b"\x80\0" and ciaddr == bytes(4)
+                        and options.get(50) == client and options.get(54) == server,
+                        "invalid SELECTING request")
+                transaction = xid, mac
+                continue
+            require(mac == transaction[1] and src == ciaddr == client and flags == bytes(2)
+                    and 50 not in options and 54 not in options, "invalid leased DHCP request")
+            transaction = xid, mac
+            elapsed = timestamp - initial
+            if not renewed:
+                require(dst == server and 55 <= elapsed < 105, "expected unicast RENEWING request")
+                renewed = True
+            else:
+                require(rebind and dst == broadcast and 100 <= elapsed < 120,
+                        "expected broadcast REBINDING request before expiry")
+                rebound = True
+                server = socket.inet_aton("192.0.2.2")
+        elif (xid, mac) == transaction and src == options.get(54) == server and yiaddr == client:
+            if initial is None and dst == broadcast:
+                initial = timestamp
+            elif renewed and dst == client and timestamp < initial + 120:
+                require(rebound == rebind, "unexpected ACK before rebinding")
+                acknowledged = timestamp
+    return acknowledged is not None
 
 
 def stop(proc):
