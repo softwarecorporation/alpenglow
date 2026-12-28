@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   potato:
-    if: github.event.pull_request.number == 626 || github.event.pull_request.number == 628
+    if: github.event.pull_request.number == 626 || github.event.pull_request.number == 628 || github.event.pull_request.number == 693
     name: Exact potato image boot and persistence
     runs-on: ubuntu-26.04
     timeout-minutes: 120
