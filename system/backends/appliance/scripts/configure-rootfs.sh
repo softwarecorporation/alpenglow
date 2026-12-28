@@ -29,7 +29,7 @@ DROPBEAR_GID="775"
 CHRONY_UID="776"
 CHRONY_GID="776"
 DNSMASQ_UID="777"
-DNSMASQ_GID="777"
+DNSMASQ_GID="781"
 
 if [ ! -d "${ROOTFS}" ]; then
   echo "rootfs directory not found: ${ROOTFS}" >&2

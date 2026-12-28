@@ -1,0 +1,111 @@
+Backport the fixed-width lease-time types from inspected upstream commit
+90b18e7b1cfcf7ab0799b917d7c4d1318ed29f57 (Fix sent lease time on 64-bit systems):
+https://git.2f30.org/sdhcp/commit/90b18e7b1cfcf7ab0799b917d7c4d1318ed29f57.html
+Keep the checksum-pinned 0.1 archive; option 51 is four bytes on send and receive.
+
+Local renewal fix: arm the lease alarm after daemonizing. The 0.1 child
+otherwise loses the pre-fork alarm and never sends its renewal REQUEST.
+Only SELECTING requests identify the offer. RENEWING and REBINDING use
+ciaddr and can receive unicast replies even when the request is broadcast.
+
+--- a/sdhcp.c
++++ b/sdhcp.c
+@@ -9,0 +10 @@
++#include <stdint.h>
+@@ -77 +78 @@
+-enum { Broadcast, Unicast};
++enum { Broadcast, Unicast, Rebind };
+@@ -96 +97 @@
+-static unsigned long t1;
++static uint32_t t1;
+@@ -104 +105 @@
+-hnput(unsigned char *dst, unsigned long long src, size_t n)
++hnput(unsigned char *dst, uint32_t src, size_t n)
+@@ -245 +246 @@
+-hnoptput(unsigned char *p, int opt, long long data, size_t len)
++hnoptput(unsigned char *p, int opt, uint32_t data, size_t len)
+@@ -263 +264 @@
+-	hnput(bp.flags, Fbroadcast, sizeof bp.flags);
++	hnput(bp.flags, how == Broadcast ? Fbroadcast : 0, sizeof bp.flags);
+@@ -275,4 +276,8 @@
+-		/* memcpy(bp.ciaddr, client, sizeof bp.ciaddr); */
+-		p = hnoptput(p, ODlease, t1, sizeof t1);
+-		p = optput(p, ODipaddr, client, sizeof client);
+-		p = optput(p, ODserverid, server, sizeof server);
++		p = hnoptput(p, ODlease, t1, sizeof t1);
++		if(how == Broadcast) {
++			p = optput(p, ODipaddr, client, sizeof client);
++			p = optput(p, ODserverid, server, sizeof server);
++		} else {
++			/* RFC 2131 section 4.3.2: the client already has an address. */
++			memcpy(bp.ciaddr, client, sizeof bp.ciaddr);
++		}
+@@ -288 +293 @@
+-	ip = (how == Broadcast) ? IP(255, 255, 255, 255) : server;
++	ip = (how == Unicast) ? server : IP(255, 255, 255, 255);
+@@ -336 +340,0 @@
+-	alarm(t1);
+@@ -341,0 +346,2 @@
++	int daemonized = 0;
++	uint32_t renew, rebind;
+@@ -371,0 +378 @@
++		alarm(4);
+@@ -388 +394,0 @@
+-		acceptlease();
+@@ -389,0 +396,2 @@
++	default:
++		goto Init;
+@@ -392,11 +400,12 @@
+-	fputs("Congrats! You should be on the 'net.\n", stdout);
+-	if(fork())
+-		exit(EXIT_SUCCESS);
+-	switch (dhcprecv()) {
+-	case DHCPoffer:
+-	case DHCPack:
+-	case DHCPnak:
+-		goto Bound; /* discard offer, ACK or NAK */
+-	case Timeout:
+-		dhcpsend(DHCPrequest, Unicast);
+-		goto Renewing;
++	alarm(0);
++	t1 = 0;
++	optget(&bp, &t1, ODlease, sizeof t1);
++	t1 = ntohl(t1);
++	if(t1 < 3)
++		goto Init;
++	acceptlease();
++	if(!daemonized) {
++		fputs("Congrats! You should be on the 'net.\n", stdout);
++		if(fork())
++			exit(EXIT_SUCCESS);
++		daemonized = 1;
+@@ -403,0 +413,8 @@
++	/* fork clears the child's alarm; start the lease timer in the child. */
++	renew = t1 / 2;
++	rebind = t1 - (t1 / 8 ? t1 / 8 : 1);
++	alarm(renew);
++	while(dhcprecv() != Timeout)
++		; /* discard unsolicited packets without restarting the timer */
++	dhcpsend(DHCPrequest, Unicast);
++	alarm(rebind - renew);
+@@ -407 +423,0 @@
+-		acceptlease();
+@@ -412 +428,2 @@
+-		dhcpsend(DHCPrequest, Broadcast);
++		dhcpsend(DHCPrequest, Rebind);
++		alarm(t1 - rebind);
+@@ -413,0 +431,2 @@
++	default:
++		goto Renewing;
+@@ -416,0 +436 @@
++	case Timeout:
+@@ -420 +440 @@
+-		acceptlease();
++		optget(&bp, server, ODserverid, sizeof server);
+@@ -421,0 +442,2 @@
++	default:
++		goto Rebinding;
+@@ -481 +503,2 @@
+-	iptoaddr(&addr, IP(255, 255, 255, 255), 68);
++	/* SO_BINDTODEVICE limits both broadcast offers and unicast ACKs to ifname. */
++	iptoaddr(&addr, IP(0, 0, 0, 0), 68);
