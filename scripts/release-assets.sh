@@ -83,12 +83,6 @@ build_installer() {
   fi
 }
 
-build_host_gui_installer() {
-  cargo build --release --manifest-path "${ROOT_DIR}/system/installer/Cargo.toml" \
-    --target-dir "${ROOT_DIR}/target" --features gui --bin alpenglow-install-gui
-  GUI_INSTALLER="${ROOT_DIR}/target/release/alpenglow-install-gui"
-}
-
 if [ "${ARCH}" = aarch64 ]; then
   build_installer --bin alpenglow-install
   INSTALLER_BIN="${INSTALLER_DIR}/alpenglow-install"
@@ -105,7 +99,8 @@ fi
 ALPENGLOW_VERSION="${VERSION}" ALPENGLOW_ARCH="${ARCH}" sh "${ROOT_DIR}/scripts/build-release.sh"
 build_installer --bin alpenglow-install
 if [ "${EDITION}" = "desktop" ] && [ "${ARCH}" = "x86_64" ]; then
-  build_host_gui_installer
+  sh "${ROOT_DIR}/scripts/build-x86_64-gui.sh" "${OUT_DIR}/installer"
+  GUI_INSTALLER="${OUT_DIR}/installer/alpenglow-install-gui"
 fi
 if [ "${ALPENGLOW_EDITION}" = "standard" ] && [ "${ARCH}" = "x86_64" ]; then
   ALPENGLOW_WSL_ROOTFS="${ROOT_DIR}/build/native/rootfs" sh "${ROOT_DIR}/scripts/build-wsl.sh" "${VERSION}"
