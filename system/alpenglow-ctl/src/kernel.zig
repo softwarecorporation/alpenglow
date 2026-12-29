@@ -179,7 +179,11 @@ fn mainInner() !void {
                 mem.indexOfAny(u8, cfg.policy, "\r\n") != null) return error.InvalidPolicy;
             for (policy.groups) |group| {
                 try validateCgroupPolicyPath(group.path);
-                if ((group.memory_high orelse "").len >= 4096 or (group.memory_max orelse "").len >= 4096) return error.ValueTooLong;
+                for ([_]?[]const u8{ group.memory_high, group.memory_max }) |limit| {
+                    if (limit) |value| {
+                        if (value.len >= 4096) return error.ValueTooLong;
+                    }
+                }
             }
 
             const prefix = "/proc/sys/";

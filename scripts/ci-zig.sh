@@ -71,6 +71,9 @@ if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
   reject_policy MissingField '{"profile":"ci","groups":[{}]}'
   reject_policy UnexpectedToken '{"profile":"ci","groups":[{"path":null}]}'
   reject_policy UnexpectedToken '{"profile":"ci","groups":{}}'
+  for field in memory_high memory_max; do
+    reject_policy ValueTooLong "$(printf '{"profile":"ci","groups":[{"path":"alpenglow/ok","%s":"%04096d"}]}' "${field}" 0)"
+  done
   reject_policy InvalidSysctl '{"profile":"ci","sysctl":{"kernel..invalid":"1"}}'
   reject_policy PathTooLong "$(printf '{"profile":"ci","sysctl":{"%0247d":"1"}}' 0)"
   printf 'keep\n' | cmp -s - "${tmp}/state.env" || fail 'dry-run modified runtime state'
