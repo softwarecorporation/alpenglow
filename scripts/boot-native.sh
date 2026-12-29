@@ -183,7 +183,12 @@ build_dinit() {
 [ -f "${OUT_DIR}/state-tools/busybox" ] && [ -f "${OUT_DIR}/state-tools/blkid" ] && [ -f "${OUT_DIR}/state-tools/lib/ld-musl-${ARCH}.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libblkid.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libeconf.so.0" ] || build_state_tools
 [ -f "${OUT_DIR}/dinit" ] || build_dinit
 . "${ROOT_DIR}/scripts/lib/toybox-safety.sh"
-check_toybox_safety "${OUT_DIR}/toybox"
+# The host may be macOS. Inspect the target binary once, then reuse the exact
+# applet list for both the safety gate and service selection.
+TOYBOX_APPLETS="$(docker run --rm --network none --platform "${DOCKER_PLATFORM}" \
+  -v "${OUT_DIR}:/out:ro" alpine:3.21 /out/toybox)"
+check_toybox_applets "${OUT_DIR}/toybox" "${TOYBOX_APPLETS}"
+toybox_has() { printf '%s\n' "${TOYBOX_APPLETS}" | tr '[:space:]' '\n' | grep -Fxq -- "$1"; }
 
 # Zig init (replaces /bin/toybox sh /init)
 if [ -z "${ZIG:-}" ]; then
@@ -516,12 +521,10 @@ for applet in sh ls cat cp mv rm mkdir rmdir ln mount umount ps kill sleep echo 
 done
 cp "${OUT_DIR}/state-tools/busybox" "${ROOTFS_DIR}/bin/busybox"
 ln -sf /bin/busybox "${ROOTFS_DIR}/bin/sh"
-"${ROOTFS_DIR}/bin/busybox" --list | grep -qx passwd || { echo "BusyBox passwd is required for console provisioning" >&2; exit 1; }
 ln -sf /bin/busybox "${ROOTFS_DIR}/bin/passwd"
 cp "${OUT_DIR}/state-tools/blkid" "${ROOTFS_DIR}/sbin/blkid"
 mkdir -p "${ROOTFS_DIR}/lib"
 cp "${OUT_DIR}/state-tools/lib/"* "${ROOTFS_DIR}/lib/"
-toybox_has() { "${OUT_DIR}/toybox" "$1" --help >/dev/null 2>&1; }
 ln -sf /bin/toybox "${ROOTFS_DIR}/sbin/init"
 ln -sf /bin/toybox "${ROOTFS_DIR}/sbin/getty"
 ln -sf /bin/toybox "${ROOTFS_DIR}/sbin/modprobe"
@@ -669,6 +672,9 @@ GWRAP
   chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglowed-run.sh"
   chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglow-greeter-run.sh"
 elif [ "${BUILD_PROFILE}" != minimal ]; then
+  target_alpenglowed() {
+    [ -x "$1" ] && file -Lb "$1" | grep -q "^ELF 64-bit LSB .*${ELF_MACHINE}"
+  }
   ALPENGLOWED_BIN="${ALPENGLOWED_BIN:-}"
   if [ -z "${ALPENGLOWED_BIN}" ]; then
     for candidate in \
@@ -676,10 +682,13 @@ elif [ "${BUILD_PROFILE}" != minimal ]; then
       "${ROOT_DIR}/../alpenglowed/target/release/alpenglowed" \
       "${ROOT_DIR}/../alpenglowed/target/debug/alpenglowed"
     do
-      [ -x "${candidate}" ] && { ALPENGLOWED_BIN="${candidate}"; break; }
+      target_alpenglowed "${candidate}" && { ALPENGLOWED_BIN="${candidate}"; break; }
     done
+  elif ! target_alpenglowed "${ALPENGLOWED_BIN}"; then
+    echo "ERROR: ALPENGLOWED_BIN must be an executable ${ARCH} ELF: ${ALPENGLOWED_BIN}" >&2
+    exit 1
   fi
-  if [ -n "${ALPENGLOWED_BIN}" ] && [ -x "${ALPENGLOWED_BIN}" ]; then
+  if [ -n "${ALPENGLOWED_BIN}" ]; then
     mkdir -p "${ROOTFS_DIR}/usr/bin"
     cp "${ALPENGLOWED_BIN}" "${ROOTFS_DIR}/usr/bin/alpenglowed"
     chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglowed"
@@ -757,14 +766,6 @@ fi
 # Syntax checks cannot establish runtime semantics; exercise the POSIX constructs
 # used by the boot scripts separately before checking each script's syntax.
 echo "→ Checking initramfs shell scripts..."
-"${ROOTFS_DIR}/bin/busybox" sh -ec '
-  set -u
-  f() { local_value=$1; [ "$local_value" = ok ]; }
-  value=$(f ok && printf ok)
-  [ "$value" = ok ]
-  for value in one two; do case "$value" in two) break ;; esac; done
-  [ "$value" = two ]
-'
 find "${ROOTFS_DIR}" -type f -exec grep -Il '^#!' {} + | while IFS= read -r script; do
   IFS= read -r first < "${script}" || continue
   case "${first}" in
@@ -776,14 +777,27 @@ find "${ROOTFS_DIR}" -type f -exec grep -Il '^#!' {} + | while IFS= read -r scri
   esac
   case "${first}" in
     '#!/bin/sh')
-      "${ROOTFS_DIR}/bin/busybox" sh -n "${script}" || { echo "shell syntax error: ${script}" >&2; exit 1; }
+      printf '/rootfs/%s\n' "${script#"${ROOTFS_DIR}/"}"
       ;;
     '#!'*sh|'#!'*sh\ *|'#!/usr/bin/env '*sh*)
       echo "unsupported initramfs shell interpreter: ${script}: ${first}" >&2
       exit 1
       ;;
   esac
-done
+done > "${OUT_DIR}/initramfs-shell-files"
+docker run --rm -i --network none --platform "${DOCKER_PLATFORM}" \
+  -v "${ROOTFS_DIR}:/rootfs:ro" alpine:3.21 /rootfs/bin/busybox sh -ec '
+  set -u
+  /rootfs/bin/busybox --list | grep -qx passwd || { echo "BusyBox passwd is required for console provisioning" >&2; exit 1; }
+  f() { local_value=$1; [ "$local_value" = ok ]; }
+  value=$(f ok && printf ok)
+  [ "$value" = ok ]
+  for value in one two; do case "$value" in two) break ;; esac; done
+  [ "$value" = two ]
+  while IFS= read -r script; do
+    /rootfs/bin/busybox sh -n "$script" || { echo "shell syntax error: $script" >&2; exit 1; }
+  done
+' < "${OUT_DIR}/initramfs-shell-files"
 
 # Build initramfs
 echo "→ Building initramfs..."

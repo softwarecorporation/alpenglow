@@ -20,6 +20,24 @@ elf(root / 'wrong', 62)
 (root.parent / 'x86-kernel').write_bytes(bytes(0x202) + b'HdrS')
 PY
 mv "${tmp}/root/wrong" "${tmp}/wrong"
+# A sibling host build must not hide a matching fallback or enter a dev image.
+(
+  export ARCH=aarch64 ELF_MACHINE=aarch64 ROOT_DIR="${tmp}/repo" ROOTFS_DIR="${tmp}/dev"
+  unset ALPENGLOWED_BIN
+  target="${tmp}/alpenglowed/target"
+  mkdir -p "$ROOT_DIR" "$target/release" "$target/debug"
+  cp "${tmp}/wrong" "$target/release/alpenglowed"
+  cp "${tmp}/root/bin/toybox" "$target/debug/alpenglowed"
+  chmod +x "$target/release/alpenglowed" "$target/debug/alpenglowed"
+  sed -n '/^  target_alpenglowed() {/,/^fi$/p' "${root}/scripts/boot-native.sh" | sed '$d' > "${tmp}/install"
+  sh -eu "${tmp}/install"
+  cmp "$ROOTFS_DIR/usr/bin/alpenglowed" "$target/debug/alpenglowed"
+  if ALPENGLOWED_BIN="$target/release/alpenglowed" sh -eu "${tmp}/install" 2>"${tmp}/error"; then
+    echo 'wrong-architecture ALPENGLOWED_BIN accepted' >&2
+    exit 1
+  fi
+  grep -q 'executable aarch64 ELF' "${tmp}/error"
+)
 python3 "${root}/scripts/check-release-architecture.py" aarch64 "${tmp}/root" "${tmp}/arm-kernel"
 if python3 "${root}/scripts/check-release-architecture.py" aarch64 "${tmp}/root" "${tmp}/x86-kernel" >"${tmp}/error" 2>&1; then
   echo 'wrong-architecture kernel accepted' >&2
