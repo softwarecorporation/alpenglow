@@ -166,14 +166,14 @@ build_dinit() {
   require_cmd docker
   echo "→ Building dinit ${DINIT_VERSION}..."
   docker run --rm --platform "${DOCKER_PLATFORM}" -v "${OUT_DIR}:/out" alpine:3.21 sh -ec '
-    apk add --no-cache g++ make curl tar xz musl-dev bash >/dev/null
+    apk add --no-cache g++ make m4 curl tar xz musl-dev bash >/dev/null
     curl -fsSL https://github.com/davmac314/dinit/releases/download/v'"${DINIT_VERSION}"'/dinit-'"${DINIT_VERSION}"'.tar.xz -o /tmp/dinit.tar.xz
     echo "'"${DINIT_SHA256}"'  /tmp/dinit.tar.xz" | sha256sum -c - || exit 1
     tar -xf /tmp/dinit.tar.xz -C /tmp
     cd /tmp/dinit-'"${DINIT_VERSION}"'
-    ./configure --static >/dev/null 2>&1
-    make -j$(nproc) CXXFLAGS="-static" LDFLAGS="-static" >/dev/null 2>&1
-    make install DESTDIR=/out/dinit-install >/dev/null 2>&1
+    ./configure --static >/dev/null
+    make -j$(nproc) CXXFLAGS="-static" LDFLAGS="-static" >/dev/null
+    make install DESTDIR=/out/dinit-install >/dev/null
     cp /out/dinit-install/sbin/dinit /out/dinit
   ' 2>&1
   echo "  dinit: ${OUT_DIR}/dinit"
