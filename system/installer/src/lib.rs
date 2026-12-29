@@ -1,3 +1,5 @@
+pub mod gpt;
+pub mod inuse;
 mod tui;
 
 use std::ffi::OsString;
@@ -6,10 +8,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 #[derive(Debug)]
 pub enum InstallError {
     Io(io::Error),
     InvalidTarget(String),
+    Verify(String),
 }
 
 impl fmt::Display for InstallError {
@@ -17,6 +22,7 @@ impl fmt::Display for InstallError {
         match self {
             InstallError::Io(err) => write!(f, "{err}"),
             InstallError::InvalidTarget(msg) => write!(f, "{msg}"),
+            InstallError::Verify(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -42,10 +48,17 @@ pub struct DiskIdentity {
     pub model: String,
     pub size_bytes: u64,
     pub removable: bool,
+    kernel_name: String,
     device: u64,
     inode: u64,
     rdev: u64,
     diskseq: u64,
+}
+
+impl DiskIdentity {
+    pub fn matches_confirmation(&self, confirmation: &str) -> bool {
+        self.path.file_name().and_then(|name| name.to_str()) == Some(confirmation)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -88,6 +101,8 @@ fn disk_identity(path: &Path, metadata: &fs::Metadata) -> Result<DiskIdentity, I
         model,
         size_bytes,
         removable,
+        kernel_name: inuse::disk_name(&sysfs)
+            .ok_or_else(|| InstallError::InvalidTarget(inuse::InUse::Unknown.label()))?,
         device: metadata.dev(),
         inode: metadata.ino(),
         rdev: metadata.rdev(),
@@ -106,18 +121,42 @@ pub fn inspect_install_disk(path: &Path) -> Result<DiskIdentity, InstallError> {
     disk_identity(path, &fs::metadata(path)?)
 }
 
+enum InstallTarget<'a> {
+    Path(&'a Path, bool),
+    Confirmed(&'a DiskIdentity, &'a str),
+}
+
 pub fn install_image_to_disk(
     source: &Path,
     disk: &DiskIdentity,
     confirmation: &str,
 ) -> Result<u64, InstallError> {
-    if disk.path.file_name().and_then(|name| name.to_str()) != Some(confirmation) {
-        return Err(InstallError::InvalidTarget(
-            "device name does not match".into(),
-        ));
-    }
-    let compressed = source.extension().and_then(|ext| ext.to_str()) == Some("zst");
-    install_image_inner(source, &disk.path, false, compressed, Some(disk))
+    install_image_inner(
+        source,
+        InstallTarget::Confirmed(disk, confirmation),
+        is_zstd_path(source),
+        false,
+        |_| {},
+    )
+    .map(|(bytes, _)| bytes)
+}
+
+/// Keep the confirmed device exclusively open through read-back and GPT relocation.
+pub fn install_image_to_disk_verified(
+    source: &Path,
+    disk: &DiskIdentity,
+    confirmation: &str,
+    on_progress: impl FnMut(InstallProgress),
+) -> Result<(u64, gpt::GptOutcome), InstallError> {
+    let (bytes, mut output) = install_image_inner(
+        source,
+        InstallTarget::Confirmed(disk, confirmation),
+        is_zstd_path(source),
+        true,
+        on_progress,
+    )?;
+    let outcome = gpt::relocate_backup_gpt(&mut output, bytes)?;
+    Ok((bytes, outcome))
 }
 
 pub fn default_live_source() -> PathBuf {
@@ -232,12 +271,182 @@ fn target_metadata(
     )))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallPhase {
+    Writing,
+    Verifying,
+}
+
+/// Bytes handled so far in the current phase and, when known, the expected total (plain image
+/// size, or the decompressed size recorded in a zstd frame header). While verifying, the total
+/// is always known: it is what was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallProgress {
+    pub phase: InstallPhase,
+    pub written: u64,
+    pub total: Option<u64>,
+}
+
+impl InstallProgress {
+    /// Whole percent complete, clamped to 100; `None` when the total is unknown.
+    pub fn percent(&self) -> Option<u8> {
+        let total = self.total.filter(|total| *total > 0)?;
+        Some((self.written.min(total).saturating_mul(100) / total) as u8)
+    }
+}
+
+const COPY_BUFFER: usize = 1 << 20;
+const PROGRESS_STEP: u64 = 4 << 20;
+
+/// Decompressed size of a zstd file when its first frame header records it.
+fn zstd_content_size(file: &mut File) -> io::Result<Option<u64>> {
+    let mut header = [0u8; 18];
+    let read = file.read(&mut header)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(zstd::zstd_safe::get_frame_content_size(&header[..read])
+        .ok()
+        .flatten())
+}
+
+fn is_zstd_path(source: &Path) -> bool {
+    source.extension().and_then(|ext| ext.to_str()) == Some("zst")
+}
+
+/// Copies `source` onto `target`, decompressing a `.zst` source, and reports progress. Flushes
+/// and syncs so a successful return means the data reached the device.
+pub fn install_image_with_progress<F>(
+    source: &Path,
+    target: &Path,
+    allow_regular_file: bool,
+    on_progress: F,
+) -> Result<u64, InstallError>
+where
+    F: FnMut(InstallProgress),
+{
+    install_image_inner(
+        source,
+        InstallTarget::Path(target, allow_regular_file),
+        is_zstd_path(source),
+        false,
+        on_progress,
+    )
+    .map(|(bytes, _)| bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Asks the kernel to forget cached pages of `file`, so a read-back comes from the device and
+/// not from the data we just wrote. On a block device the buffer cache is flushed as well.
+#[cfg(target_os = "linux")]
+fn drop_cached_pages(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    const BLKFLSBUF: u32 = 0x1261;
+    let fd = file.as_raw_fd();
+    // The cache hint is best effort, but a device must be flushed before claiming verification.
+    unsafe {
+        libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+    if is_block_device(&file.metadata()?) && unsafe { libc::ioctl(fd, BLKFLSBUF as _, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Re-reads the first `len` bytes of `target` (after dropping cached pages) and checks their
+/// SHA-256 against `expected`.
+pub fn verify_written<F>(
+    target: &Path,
+    len: u64,
+    expected: &[u8],
+    on_progress: F,
+) -> Result<(), InstallError>
+where
+    F: FnMut(InstallProgress),
+{
+    verify_open_file(&mut File::open(target)?, len, expected, on_progress)
+}
+
+fn verify_open_file(
+    file: &mut File,
+    len: u64,
+    expected: &[u8],
+    mut on_progress: impl FnMut(InstallProgress),
+) -> Result<(), InstallError> {
+    #[cfg(target_os = "linux")]
+    drop_cached_pages(file)?;
+    file.seek(SeekFrom::Start(0))?;
+    let verifying = |done| InstallProgress {
+        phase: InstallPhase::Verifying,
+        written: done,
+        total: Some(len),
+    };
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; COPY_BUFFER];
+    let mut done = 0u64;
+    let mut reported = 0u64;
+    on_progress(verifying(done));
+    while done < len {
+        let want = (len - done).min(buffer.len() as u64) as usize;
+        let read = file.read(&mut buffer[..want])?;
+        if read == 0 {
+            return Err(InstallError::Verify(format!(
+                "Verification failed: the disk ended after {done} of {len} bytes."
+            )));
+        }
+        hasher.update(&buffer[..read]);
+        done += read as u64;
+        if done - reported >= PROGRESS_STEP {
+            reported = done;
+            on_progress(verifying(done));
+        }
+    }
+    let actual = hasher.finalize();
+    on_progress(verifying(done));
+    if actual.as_slice() != expected {
+        return Err(InstallError::Verify(format!(
+            "Verification failed: the data on the disk differs from the image (expected {}, read {}). The disk may be faulty.",
+            hex(&expected[..expected.len().min(6)]),
+            hex(&actual[..6])
+        )));
+    }
+    Ok(())
+}
+
+/// Like [`install_image_with_progress`], then re-reads the disk and checks it against the image.
+pub fn install_image_verified<F>(
+    source: &Path,
+    target: &Path,
+    allow_regular_file: bool,
+    on_progress: F,
+) -> Result<u64, InstallError>
+where
+    F: FnMut(InstallProgress),
+{
+    install_image_inner(
+        source,
+        InstallTarget::Path(target, allow_regular_file),
+        is_zstd_path(source),
+        true,
+        on_progress,
+    )
+    .map(|(bytes, _)| bytes)
+}
+
 pub fn install_image(
     source: &Path,
     target: &Path,
     allow_regular_file: bool,
 ) -> Result<u64, InstallError> {
-    install_image_inner(source, target, allow_regular_file, false, None)
+    install_image_inner(
+        source,
+        InstallTarget::Path(target, allow_regular_file),
+        false,
+        false,
+        |_| {},
+    )
+    .map(|(bytes, _)| bytes)
 }
 
 pub fn install_image_maybe_compressed(
@@ -245,17 +454,27 @@ pub fn install_image_maybe_compressed(
     target: &Path,
     allow_regular_file: bool,
 ) -> Result<u64, InstallError> {
-    let compressed = source.extension().and_then(|ext| ext.to_str()) == Some("zst");
-    install_image_inner(source, target, allow_regular_file, compressed, None)
+    install_image_with_progress(source, target, allow_regular_file, |_| {})
 }
 
 fn install_image_inner(
     source: &Path,
-    target: &Path,
-    allow_regular_file: bool,
-    compressed: bool,
-    expected_disk: Option<&DiskIdentity>,
-) -> Result<u64, InstallError> {
+    target: InstallTarget<'_>,
+    mut compressed: bool,
+    verify: bool,
+    mut on_progress: impl FnMut(InstallProgress),
+) -> Result<(u64, File), InstallError> {
+    let (target, allow_regular_file, expected_disk) = match target {
+        InstallTarget::Path(path, allow) => (path, allow, None),
+        InstallTarget::Confirmed(disk, confirmation) => {
+            if !disk.matches_confirmation(confirmation) {
+                return Err(InstallError::InvalidTarget(
+                    "device name does not match".into(),
+                ));
+            }
+            (disk.path.as_path(), false, Some(disk))
+        }
+    };
     let target_metadata = target_metadata(target, allow_regular_file)?;
     let mut input = File::open(source)?;
     let source_metadata = input.metadata()?;
@@ -267,7 +486,7 @@ fn install_image_inner(
     }
     let is_block = target_metadata.as_ref().is_some_and(is_block_device);
     let mut options = OpenOptions::new();
-    options.write(true);
+    options.write(true).read(verify);
     if target_metadata.is_none() && allow_regular_file {
         options.create_new(true);
     }
@@ -289,6 +508,12 @@ fn install_image_inner(
             return Err(InstallError::InvalidTarget(
                 "disk identity changed; select it again".into(),
             ));
+        }
+        if verify {
+            // Match the open device, not a /dev alias that could have changed since selection.
+            if let Some(reason) = inuse::disks_in_use(source)?.get(&expected.kernel_name) {
+                return Err(InstallError::InvalidTarget(reason.label()));
+            }
         }
     }
     if is_block_device(&output_metadata) != is_block
@@ -325,7 +550,41 @@ fn install_image_inner(
     let image_size = if is_block {
         let capacity = output.seek(SeekFrom::End(0))?;
         output.seek(SeekFrom::Start(0))?;
-        let image_size = if compressed {
+        // Only the confirmed GUI install promises a bootable GPT layout.
+        // The generic copy and verification APIs also accept arbitrary raw data.
+        let image_size = if verify && expected_disk.is_some() {
+            let sector_size = gpt::logical_sector_size(&output)?;
+            // An open source descriptor still permits in-place edits. Validate and write
+            // the same anonymous snapshot. Keep it compressed on the live system's tmpfs.
+            let mut snapshot = tempfile::tempfile()?;
+            let mut original = Read::by_ref(&mut input).take(source_metadata.len());
+            if compressed {
+                io::copy(&mut original, &mut snapshot)?;
+            } else {
+                if source_metadata.len() > capacity {
+                    return Err(InstallError::InvalidTarget(
+                        "the image exceeds the disk size".into(),
+                    ));
+                }
+                zstd::stream::copy_encode(&mut original, &mut snapshot, 1)?;
+                compressed = true;
+            }
+            if original.limit() != 0
+                || input.read(&mut [0])? != 0
+                || input.metadata()?.modified()? != source_metadata.modified()?
+            {
+                return Err(InstallError::Io(io::Error::other(
+                    "source image changed during preflight",
+                )));
+            }
+            snapshot.rewind()?;
+            input = snapshot;
+            gpt::check_image(
+                zstd::stream::Decoder::new(&mut input)?,
+                capacity,
+                sector_size,
+            )?
+        } else if compressed {
             io::copy(
                 &mut zstd::stream::Decoder::new(&mut input)?,
                 &mut io::sink(),
@@ -334,6 +593,9 @@ fn install_image_inner(
             input.seek(SeekFrom::End(0))?
         };
         input.seek(SeekFrom::Start(0))?;
+        if image_size == 0 {
+            return Err(InstallError::InvalidTarget("the image is empty".into()));
+        }
         if image_size > capacity {
             return Err(InstallError::InvalidTarget(format!(
                 "image requires {image_size} bytes but target has {capacity} bytes"
@@ -344,27 +606,60 @@ fn install_image_inner(
         output.set_len(0)?;
         None
     };
-    let mut output = BufWriter::new(output);
+    let total = match image_size {
+        Some(size) => Some(size),
+        None if compressed => zstd_content_size(&mut input)?,
+        None => Some(source_metadata.len()),
+    };
     let mut input: Box<dyn Read> = if compressed {
         Box::new(BufReader::new(zstd::stream::Decoder::new(input)?))
     } else {
         Box::new(BufReader::new(input))
     };
-    let bytes = if let Some(expected) = image_size {
-        let copied = io::copy(&mut input.by_ref().take(expected), &mut output)?;
+    // A frame header is only a progress hint. Bound device writes by the full preflight pass.
+    let mut bounded = input.by_ref().take(image_size.unwrap_or(u64::MAX));
+    let mut writer = BufWriter::new(&mut output);
+    let mut hasher = verify.then(Sha256::new);
+    let writing = |written| InstallProgress {
+        phase: InstallPhase::Writing,
+        written,
+        total,
+    };
+    let mut buffer = vec![0u8; COPY_BUFFER];
+    let mut written = 0u64;
+    let mut reported = 0u64;
+    on_progress(writing(written));
+    loop {
+        let read = bounded.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..read])?;
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(&buffer[..read]);
+        }
+        written += read as u64;
+        if written - reported >= PROGRESS_STEP {
+            reported = written;
+            on_progress(writing(written));
+        }
+    }
+    if let Some(expected) = image_size {
         let mut extra = [0u8; 1];
-        if copied != expected || input.read(&mut extra)? != 0 {
+        if written != expected || input.read(&mut extra)? != 0 {
             return Err(InstallError::Io(io::Error::other(
                 "source image changed during installation",
             )));
         }
-        copied
-    } else {
-        io::copy(&mut input, &mut output)?
-    };
-    output.flush()?;
-    output.get_ref().sync_all()?;
-    Ok(bytes)
+    }
+    writer.flush()?;
+    drop(writer);
+    output.sync_all()?;
+    on_progress(writing(written));
+    if let Some(hasher) = hasher {
+        verify_open_file(&mut output, written, &hasher.finalize(), on_progress)?;
+    }
+    Ok((written, output))
 }
 
 #[cfg(unix)]
