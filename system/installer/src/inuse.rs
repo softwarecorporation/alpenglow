@@ -117,19 +117,19 @@ fn sysfs_disks_of(name: &str, sys_class_block: &Path, depth: usize) -> Vec<Strin
     let Ok(real) = fs::canonicalize(&node) else {
         return Vec::new();
     };
+    let whole = if real.join("partition").exists() {
+        let Some(parent) = real.parent() else {
+            return Vec::new();
+        };
+        parent
+    } else {
+        real.as_path()
+    };
     let mut disks = Vec::new();
-    if real.join("partition").exists() {
-        if let Some(parent) = real
-            .parent()
-            .and_then(|parent| parent.file_name())
-            .and_then(|parent| parent.to_str())
-        {
-            disks.push(parent.to_string());
-        }
-    } else if let Some(own) = real.file_name().and_then(|own| own.to_str()) {
+    if let Some(own) = whole.file_name().and_then(|own| own.to_str()) {
         disks.push(own.to_string());
     }
-    if let Ok(slaves) = fs::read_dir(real.join("slaves")) {
+    if let Ok(slaves) = fs::read_dir(whole.join("slaves")) {
         for slave in slaves.flatten() {
             if let Some(slave) = slave.file_name().to_str() {
                 disks.extend(sysfs_disks_of(slave, sys_class_block, depth + 1));
@@ -303,15 +303,25 @@ mod tests {
         let dm = devices.join("block/dm-0");
         fs::create_dir_all(dm.join("slaves")).unwrap();
         symlink(&vdb1, dm.join("slaves/vdb1")).unwrap();
+        // A partition on RAID must also resolve the whole array's backing disks.
+        let md = devices.join("virtual/block/md0");
+        let md0p1 = md.join("md0p1");
+        fs::create_dir_all(&md0p1).unwrap();
+        fs::write(md0p1.join("partition"), "1").unwrap();
+        fs::create_dir_all(md.join("slaves")).unwrap();
+        symlink(&vda2, md.join("slaves/vda2")).unwrap();
+        symlink(&vdb1, md.join("slaves/vdb1")).unwrap();
         symlink(&vda, class.join("vda")).unwrap();
         symlink(&vda2, class.join("vda2")).unwrap();
         symlink(&vdb1, class.join("vdb1")).unwrap();
         symlink(&dm, class.join("dm-0")).unwrap();
+        symlink(&md, class.join("md0")).unwrap();
+        symlink(&md0p1, class.join("md0p1")).unwrap();
 
         // The /dev nodes, including a mapper-style symlink.
         let dev = dir.path().join("dev");
         fs::create_dir_all(dev.join("mapper")).unwrap();
-        for node in ["vda", "vda2", "vdb1", "dm-0"] {
+        for node in ["vda", "vda2", "vdb1", "dm-0", "md0", "md0p1"] {
             fs::write(dev.join(node), "").unwrap();
         }
         symlink(dev.join("dm-0"), dev.join("mapper/vg-root")).unwrap();
@@ -322,6 +332,24 @@ mod tests {
         // A device-mapper node resolves through its slaves to the disk underneath.
         let mapped = resolve(dev.join("mapper/vg-root").to_str().unwrap());
         assert!(mapped.contains(&"vdb".to_string()), "got {mapped:?}");
+        assert_eq!(
+            resolve(dev.join("md0p1").to_str().unwrap()),
+            ["md0", "vda", "vdb"]
+        );
+        let mounts = parse_mountinfo("28 1 9:1 / /srv/raid rw - ext4 /dev/md0p1 rw\n");
+        let blocked = blocked_disks(&mounts, Path::new("/run/installer.img"), &|source| {
+            resolve(
+                dev.join(source.strip_prefix("/dev/").unwrap())
+                    .to_str()
+                    .unwrap(),
+            )
+        });
+        for disk in ["md0", "vda", "vdb"] {
+            assert_eq!(
+                blocked.get(disk),
+                Some(&InUse::Mounted("/srv/raid".to_string()))
+            );
+        }
         assert!(resolve("/nonexistent/dev").is_empty());
     }
 }
