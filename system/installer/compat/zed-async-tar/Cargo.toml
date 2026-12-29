@@ -1,0 +1,9 @@
+[package]
+name = "zed-async-tar"
+version = "0.5.0-zed"
+edition = "2021"
+license-file = "../../../../LICENSE"
+publish = false
+
+[dependencies]
+async-tar = "0.7"
