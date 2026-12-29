@@ -31,7 +31,9 @@ fn shm_mount_opts() [*:0]const u8 {
 }
 
 fn syserr2errno(ret: usize) std.os.linux.E {
-    return std.os.linux.errno(ret);
+    // Zig 0.15 exposes the raw Linux decoder on E, independent of the host libc.
+    if (@hasDecl(std.os.linux, "errno")) return std.os.linux.errno(ret);
+    return std.os.linux.E.init(ret);
 }
 
 fn mount(src: [*:0]const u8, target: [*:0]const u8, fstype: [*:0]const u8, flags: usize, data: ?*anyopaque) !void {
