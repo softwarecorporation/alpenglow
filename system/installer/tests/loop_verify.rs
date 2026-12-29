@@ -1,5 +1,5 @@
 //! Verification must read the device, not the page cache of what was just written. Needs root
-//! and losetup, so it skips (and passes) elsewhere; CI runs it under sudo.
+//! and losetup, so CI runs this explicitly under sudo and fails if setup is unavailable.
 
 use alpenglow_installer::wizard::is_root;
 use alpenglow_installer::{install_image_verified, verify_written};
@@ -33,18 +33,13 @@ impl Drop for LoopDevice {
 }
 
 #[test]
+#[ignore = "requires root and a disposable Linux loop device"]
 fn verification_notices_corruption_on_the_device_behind_the_page_cache() {
-    if !is_root() {
-        eprintln!("skipping: needs root");
-        return;
-    }
+    assert!(is_root(), "run this test as root");
     let dir = tempfile::tempdir().unwrap();
     let backing = dir.path().join("backing.img");
     fs::write(&backing, vec![0u8; 16 * 1024 * 1024]).unwrap();
-    let Some(device) = LoopDevice::attach(&backing) else {
-        eprintln!("skipping: losetup unavailable");
-        return;
-    };
+    let device = LoopDevice::attach(&backing).expect("could not set up a disposable loop device");
 
     // udev/blkid often keep a block device open; the kernel then keeps its page cache across our
     // writer closing, so a read-back would see what we wrote rather than what the media holds.

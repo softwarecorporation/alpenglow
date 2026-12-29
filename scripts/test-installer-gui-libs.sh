@@ -1,11 +1,12 @@
 #!/bin/sh
 # Verify the live-root glibc bundle covers the installer GUI's shared-library needs.
-# Usage: test-installer-gui-libs.sh [path/to/alpenglow-install-gui]
+# Usage: test-installer-gui-libs.sh [path/to/alpenglow-install-gui] [path/to/glibc-libs]
 # Uses only temp fixtures; no image builds, downloads, or guest boots.
 set -eu
 
 ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 BIN="${1:-${ROOT_DIR}/target/debug/alpenglow-install-gui}"
+BUNDLE="${2:-}"
 BUNDLE_SCRIPT="${ROOT_DIR}/system/backends/appliance/scripts/install-graphics-libs.sh"
 BOOT_SCRIPT="${ROOT_DIR}/scripts/boot-native.sh"
 TMP="$(mktemp -d)"
@@ -59,15 +60,12 @@ cache_stale "${TMP}/old" || fail "pre-fix bundle cache would not be rebuilt"
 
 # 4. Loader check: a root laid out like the live root (no LD_LIBRARY_PATH, no ld.so.cache)
 #    must resolve every library through the loader's own search path. Needs root for chroot.
-if [ "$(id -u)" = 0 ] && command -v chroot >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; then
+if [ -n "${BUNDLE}" ]; then
+  [ -f "${BUNDLE}/lib64/ld-linux-x86-64.so.2" ] || fail "missing loader in ${BUNDLE}"
   root="${TMP}/live"
-  mkdir -p "${root}/usr/bin" "${root}/lib/x86_64-linux-gnu" "${root}/lib64"
+  mkdir -p "${root}/usr/bin"
+  cp -a "${BUNDLE}/lib" "${BUNDLE}/lib64" "${root}/"
   cp "${BIN}" "${root}/usr/bin/alpenglow-install-gui"
-  ldd "${BIN}" | awk '$3 ~ /^\// {print $3}' | while read -r dep; do
-    cp -L "${dep}" "${root}/lib/x86_64-linux-gnu/"
-  done
-  loader="$(ldd "${BIN}" | awk '/ld-linux/ {print $1}')"
-  cp -L "${loader}" "${root}/lib64/ld-linux-x86-64.so.2"
   out="$(env -u LD_LIBRARY_PATH chroot "${root}" /lib64/ld-linux-x86-64.so.2 --inhibit-cache --list /usr/bin/alpenglow-install-gui 2>&1)" ||
     fail "loader could not list dependencies: ${out}"
   case "${out}" in
@@ -79,7 +77,7 @@ if [ "$(id -u)" = 0 ] && command -v chroot >/dev/null 2>&1 && command -v ldd >/d
     case "${out}" in *"not found"*) ;; *) fail "loader check did not detect missing xkb libs" ;; esac
   fi
 else
-  printf 'test-installer-gui-libs: skipping loader check (needs root, chroot, ldd)\n'
+  printf 'test-installer-gui-libs: static checks only (pass the glibc-libs directory to test the loader)\n'
 fi
 
 printf 'test-installer-gui-libs: ok\n'

@@ -55,11 +55,14 @@ jobs:
       - name: Build and test installer GUI
         run: cargo test --locked -p alpenglow-installer --features gui
       - name: Check write verification against a real block device
-        run: sudo env "PATH=${PATH}:/usr/sbin:/sbin" "RUSTUP_HOME=${RUSTUP_HOME:-${HOME}/.rustup}" "CARGO_HOME=${CARGO_HOME:-${HOME}/.cargo}" cargo test --locked -p alpenglow-installer --test loop_verify -- --nocapture
+        run: |
+          test_bin=$(cargo test --locked -p alpenglow-installer --features gui --test loop_verify --no-run --message-format=json | jq -er 'select(.target.name == "loop_verify" and .executable != null) | .executable')
+          sudo "$test_bin" --ignored --nocapture
       - name: Check live-root library coverage
         run: |
           cargo build --locked -p alpenglow-installer --features gui --bin alpenglow-install-gui
-          sudo sh scripts/test-installer-gui-libs.sh target/debug/alpenglow-install-gui
+          sh system/backends/appliance/scripts/install-graphics-libs.sh "$RUNNER_TEMP/installer"
+          sudo sh scripts/test-installer-gui-libs.sh target/debug/alpenglow-install-gui "$RUNNER_TEMP/installer/glibc-libs"
 
   installer-gui-aarch64:
     name: Alpenglow installer GUI aarch64 musl build
