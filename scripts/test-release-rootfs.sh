@@ -26,16 +26,13 @@ compose() (
   ALPENGLOW_MODULE="${OUT_DIR}/none.ko"
   [ "${FAST}" != 1 ] || ZIG_INIT=1
   [ "${ZIG_INIT:-0}" != "1" ] || stub "${OUT_DIR}/alpenglow-init"
-  mkdir -p "${ROOTFS_DIR}/bin" "${ROOTFS_DIR}/sbin" "${ROOTFS_DIR}/etc/alpenglow" "${ROOTFS_DIR}/dev"
+  mkdir -p "${ROOTFS_DIR}/bin" "${ROOTFS_DIR}/sbin" "${ROOTFS_DIR}/etc/alpenglow" \
+    "${ROOTFS_DIR}/dev" "${ROOTFS_DIR}/usr/local/bin"
   stub "${ROOTFS_DIR}/bin/toybox"
   stub "${ROOTFS_DIR}/bin/busybox"
   ln -s toybox "${ROOTFS_DIR}/bin/true"
   ln -s busybox "${ROOTFS_DIR}/bin/sh"
   stub "${ROOTFS_DIR}/sbin/dinit"
-  if [ "${FAST}" != "1" ]; then
-    stub "${ROOTFS_DIR}/usr/local/bin/alpenglow-kernelctl"
-    stub "${ROOTFS_DIR}/usr/local/bin/alpenglow-zramctl-zig"
-  fi
   [ "${KERNEL_POLICY}" = "none" ] ||
     cp "${BACKEND_DIR}/kernel-policy-${KERNEL_POLICY}.json" "${ROOTFS_DIR}/etc/alpenglow/kernel-policy.json"
   toybox_has() { case "$1" in mount|getty|true|sh|ifconfig|route) return 0 ;; *) return 1 ;; esac; }
@@ -57,6 +54,7 @@ payloads() {
   stub "$1/dnsmasq/usr/sbin/dnsmasq"
   stub "$1/sdhcp/usr/sbin/sdhcp"
   stub "$1/oil"
+  stub "$1/alpenglow-ctl/bin/alpenglow-ctl"
 }
 
 if [ "${1:-}" = compose-only ]; then compose "$2" "$3"; exit; fi
@@ -68,6 +66,13 @@ for edition in potato internet desktop fast; do
   check "${edition}" "${out}" >/dev/null || fail "${edition}: release rootfs rejected"
 done
 
+if compose kiosk "${tmp}/kiosk" 2>"${tmp}/err"; then fail 'kiosk built with a serial login'; fi
+grep -q 'Cannot build a locked native image' "${tmp}/err" || fail 'kiosk: wrong error'
+if ALPENGLOW_KIOSK=1 compose desktop "${tmp}/locked-desktop" 2>"${tmp}/err"; then
+  fail 'desktop kiosk override built with a serial login'
+fi
+grep -q 'Cannot build a locked native image' "${tmp}/err" || fail 'desktop kiosk: wrong error'
+
 for edition in potato internet desktop fast; do
   out="${tmp}/release-${edition}"
   payloads "${out}"
@@ -78,6 +83,24 @@ for edition in potato internet desktop fast; do
 done
 grep -qx 'depends-on = state-mount' "${tmp}/release-potato/rootfs/etc/dinit.d/boot" ||
   fail "potato release: persistent state must remain required"
+
+for edition in potato internet; do
+  boot="${tmp}/release-${edition}/rootfs/etc/dinit.d/boot"
+  grep -qx 'waits-for = alpenglow-zram' "${boot}" || fail "${edition}: missing zram service"
+  ! grep -Eq '^(depends-on|waits-for) = alpenglow-(netd|pressure)$' "${boot}" ||
+    fail "${edition}: packaging applets enabled extra services"
+done
+
+# An inactive applet can resolve on the build host but not inside the image.
+out="${tmp}/release-potato"
+ln -sf "${out}/alpenglow-ctl/bin/alpenglow-ctl" "${out}/rootfs/usr/local/bin/alpenglow-netd"
+if check potato "${out}" 2>"${tmp}/err"; then fail "host-only applet link accepted"; fi
+grep -q 'alpenglow-netd must be a relative link' "${tmp}/err" || fail "host-only applet link: wrong error"
+
+out="${tmp}/release-fast"
+ln -s alpenglow-ctl "${out}/rootfs/usr/local/bin/alpenglow-kernelctl"
+if check fast "${out}" 2>"${tmp}/err"; then fail "fast accepted a dangling applet link"; fi
+grep -q 'fast must not ship alpenglow-kernelctl' "${tmp}/err" || fail "fast applet link: wrong error"
 
 for edition in fast potato internet; do
   out="${tmp}/arm-${edition}"
