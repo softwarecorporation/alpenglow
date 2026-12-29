@@ -59,6 +59,15 @@ fn read_sector<T: Read + Seek>(dev: &mut T, lba: u64) -> io::Result<[u8; SECTOR 
     Ok(sector)
 }
 
+fn protective_mbr(mbr: &[u8; SECTOR as usize], last: u64) -> bool {
+    // Release images have a single protective partition, not a hybrid MBR.
+    mbr[510..] == [0x55, 0xaa]
+        && mbr[446 + 4] == 0xee
+        && le32(mbr, 446 + 8) == 1
+        && le32(mbr, 446 + 12) == last.min(u64::from(u32::MAX)) as u32
+        && mbr[462..510].iter().all(|&byte| byte == 0)
+}
+
 fn header_size(header: &[u8]) -> Result<usize, &'static str> {
     if &header[..8] != SIGNATURE {
         return Err("missing GPT header");
@@ -96,8 +105,9 @@ pub(crate) fn check_image(
     if sector_size != SECTOR {
         return Err(invalid("the installer requires 512-byte logical sectors"));
     }
+    let mut mbr = [0u8; SECTOR as usize];
+    image.read_exact(&mut mbr)?;
     let mut primary = [0u8; SECTOR as usize];
-    image.read_exact(&mut primary)?; // protective MBR
     image.read_exact(&mut primary)?;
     let size = header_size(&primary).map_err(invalid)?;
     let bytes = table_bytes(&primary).map_err(invalid)?;
@@ -106,6 +116,9 @@ pub(crate) fn check_image(
     let first = le64(&primary, 40);
     let last = le64(&primary, 48);
     let alternate = le64(&primary, 32);
+    if !protective_mbr(&mbr, alternate) {
+        return Err(invalid("invalid protective MBR"));
+    }
     if alternate >= capacity / SECTOR {
         return Err(invalid("the entire GPT image must fit on the disk"));
     }
@@ -174,10 +187,11 @@ pub(crate) fn check_image(
 
 /// Does the work on any seekable device of `disk_len` bytes. `image_len` is how many bytes the
 /// image occupies; the new backup must start beyond it.
-fn relocate_in<T: Read + Write + Seek>(
+fn relocate_with_sync<T: Read + Write + Seek>(
     dev: &mut T,
     disk_len: u64,
     image_len: u64,
+    sync_backup: impl FnOnce(&T) -> io::Result<()>,
 ) -> io::Result<GptOutcome> {
     if disk_len < 4 * SECTOR {
         return skipped("the disk is too small");
@@ -198,6 +212,10 @@ fn relocate_in<T: Read + Write + Seek>(
         Err(reason) => return skipped(reason),
     };
     let alternate = le64(&primary, 32);
+    let mut mbr = read_sector(dev, 0)?;
+    if !protective_mbr(&mbr, alternate) {
+        return skipped("invalid protective MBR");
+    }
     let entries_lba = le64(&primary, 72);
     let entry_size = le32(&primary, 84) as u64;
     let entries_sectors = entries_len.div_ceil(SECTOR);
@@ -249,6 +267,8 @@ fn relocate_in<T: Read + Write + Seek>(
     backup_sector[..header_size].copy_from_slice(&backup);
     dev.seek(SeekFrom::Start(new_last * SECTOR))?;
     dev.write_all(&backup_sector)?;
+    // The primary must not reference a backup that is still only in the write cache.
+    sync_backup(dev)?;
 
     let mut updated = primary;
     put64(&mut updated, 32, new_last);
@@ -259,14 +279,10 @@ fn relocate_in<T: Read + Write + Seek>(
     dev.write_all(&updated)?;
 
     // The protective MBR should cover the disk (capped at what 32 bits can hold).
-    let mbr = read_sector(dev, 0)?;
-    if mbr[510] == 0x55 && mbr[511] == 0xAA && mbr[446 + 4] == 0xEE && le32(&mbr, 446 + 8) == 1 {
-        let mut mbr = mbr;
-        let covered = (new_last).min(u64::from(u32::MAX)) as u32;
-        put32(&mut mbr, 446 + 12, covered);
-        dev.seek(SeekFrom::Start(0))?;
-        dev.write_all(&mbr)?;
-    }
+    let covered = new_last.min(u64::from(u32::MAX)) as u32;
+    put32(&mut mbr, 446 + 12, covered);
+    dev.seek(SeekFrom::Start(0))?;
+    dev.write_all(&mbr)?;
 
     // Keep the stale backup: its unvalidated location can point into a partition.
     dev.flush()?;
@@ -302,7 +318,7 @@ pub(crate) fn logical_sector_size(file: &File) -> io::Result<u64> {
 /// Moves the backup GPT on the still-open, verified target to the end of the disk, then syncs.
 pub(crate) fn relocate_backup_gpt(file: &mut File, image_len: u64) -> io::Result<GptOutcome> {
     let disk_len = file.seek(SeekFrom::End(0))?;
-    let outcome = relocate_in(file, disk_len, image_len)?;
+    let outcome = relocate_with_sync(file, disk_len, image_len, File::sync_all)?;
     file.sync_all()?;
     Ok(outcome)
 }
@@ -315,6 +331,14 @@ mod tests {
     const ENTRIES: u64 = 128;
     const ENTRY_SIZE: u64 = 128;
     const ENTRY_SECTORS: u64 = ENTRIES * ENTRY_SIZE / SECTOR;
+
+    fn relocate_in(
+        disk: &mut Cursor<&mut Vec<u8>>,
+        len: u64,
+        image_len: u64,
+    ) -> io::Result<GptOutcome> {
+        relocate_with_sync(disk, len, image_len, |_| Ok(()))
+    }
 
     /// A valid GPT disk of `sectors` sectors with two partitions, written the way sgdisk lays it
     /// out (protective MBR, primary at LBA 1/2, backup entries then header at the end).
@@ -430,6 +454,23 @@ mod tests {
     }
 
     #[test]
+    fn invalid_protective_mbr_stops_preflight_and_relocation() {
+        let mut image = build_gpt(8192);
+        let len = image.len() as u64;
+        for offset in [450, 454, 458, 466, 510, 511] {
+            image[offset] ^= 1;
+            let error = check_image(&image[..], len, SECTOR).unwrap_err();
+            assert!(error.to_string().contains("protective MBR"));
+            let mut disk = enlarge(&image, 9000);
+            let before = disk.clone();
+            let outcome = relocate_in(&mut Cursor::new(&mut disk), 9000 * SECTOR, len).unwrap();
+            assert!(matches!(outcome, GptOutcome::Skipped(_)));
+            assert_eq!(disk, before);
+            image[offset] ^= 1;
+        }
+    }
+
+    #[test]
     fn preflight_checks_both_headers_and_both_entry_tables() {
         let mut image = build_gpt(8192);
         for lba in [1, 2, 8191 - ENTRY_SECTORS, 8191] {
@@ -458,6 +499,29 @@ mod tests {
             assert_valid_gpt(&image);
             assert!(check_image(&image[..], image.len() as u64, SECTOR).is_err());
         }
+    }
+
+    #[test]
+    fn failed_backup_sync_keeps_the_original_partition_tables_intact() {
+        let image = build_gpt(8192);
+        let mut disk = enlarge(&image, 9000);
+        let error = relocate_with_sync(
+            &mut Cursor::new(&mut disk),
+            9000 * SECTOR,
+            image.len() as u64,
+            |cursor| {
+                let bytes = cursor.get_ref();
+                assert_eq!(&bytes[8999 * 512..][..8], SIGNATURE);
+                assert_eq!(
+                    &bytes[(8999 - 32) * 512..8999 * 512],
+                    &image[1024..34 * 512]
+                );
+                Err(io::Error::other("backup sync failed"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "backup sync failed");
+        assert_eq!(&disk[..image.len()], image);
     }
 
     #[test]
