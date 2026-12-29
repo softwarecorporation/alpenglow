@@ -66,6 +66,13 @@ for edition in potato internet desktop fast; do
   check "${edition}" "${out}" >/dev/null || fail "${edition}: release rootfs rejected"
 done
 
+if compose kiosk "${tmp}/kiosk" 2>"${tmp}/err"; then fail 'kiosk built with a serial login'; fi
+grep -q 'Cannot build a locked native image' "${tmp}/err" || fail 'kiosk: wrong error'
+if ALPENGLOW_KIOSK=1 compose desktop "${tmp}/locked-desktop" 2>"${tmp}/err"; then
+  fail 'desktop kiosk override built with a serial login'
+fi
+grep -q 'Cannot build a locked native image' "${tmp}/err" || fail 'desktop kiosk: wrong error'
+
 for edition in potato internet desktop fast; do
   out="${tmp}/release-${edition}"
   payloads "${out}"

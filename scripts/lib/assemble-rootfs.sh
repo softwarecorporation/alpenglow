@@ -645,6 +645,12 @@ _assemble_production_rootfs() {
 }
 
 assemble_rootfs_config() {
+  # Both native paths start a serial getty. Neither provisions a kiosk app.
+  if [ "${SHELL_LOGIN:-1}" = 0 ] || [ "${ALPENGLOW_KIOSK:-0}" = 1 ]; then
+    echo 'Cannot build a locked native image: no kiosk app is provisioned and serial login is enabled.' >&2
+    return 1
+  fi
+
   # Install the argv[0] names before service selection. Relative links work
   # in both the staged tree and the unpacked initramfs.
   if [ "${FAST:-0}" != "1" ] && [ -f "${OUT_DIR}/alpenglow-ctl/bin/alpenglow-ctl" ]; then
