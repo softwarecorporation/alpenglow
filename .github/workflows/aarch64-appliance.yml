@@ -56,7 +56,8 @@ jobs:
           for device do :; done
           case "$device" in /dev/loop[0-9]*p2) ;; *) exit 1 ;; esac
           test -b "$device"
-          exec docker run --rm --device "$device" alpine:3.23 sh -ec 'apk add --no-cache bcachefs-tools >/dev/null; exec mkfs.bcachefs "$@"' sh "$@"
+          # Oil pulls the ARM variant of this tag. Format the host loop device natively.
+          exec docker run --rm --platform linux/amd64 --device "$device" alpine:3.23 sh -ec 'apk add --no-cache bcachefs-tools >/dev/null; exec mkfs.bcachefs "$@"' sh "$@"
           SH
           sudo chmod 755 /usr/local/bin/mkfs.bcachefs
           docker run --privileged --rm tonistiigi/binfmt --install arm64
