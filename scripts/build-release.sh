@@ -19,7 +19,19 @@ MNT_ROOT="${OUT_DIR}/mnt/root"
 MNT_STATE="${OUT_DIR}/mnt/state"
 
 ALPENGLOW_VERSION="${ALPENGLOW_VERSION:-$(date +%Y%m%d)}"
-ALPENGLOW_ARCH="${ALPENGLOW_ARCH:-x86_64}"
+ALPENGLOW_ARCH="${ALPENGLOW_ARCH:-${KERNEL_ARCH:-x86_64}}"
+# Direct callers must also use ARM EFI packaging, before touching build/native.
+case "${ALPENGLOW_ARCH}" in
+  aarch64|arm64)
+    export ALPENGLOW_ARCH=aarch64
+    exec sh "${ROOT_DIR}/scripts/release-assets.sh" "${ALPENGLOW_VERSION}"
+    ;;
+  x86_64|amd64)
+    ALPENGLOW_ARCH=x86_64
+    export KERNEL_ARCH=x86_64
+    ;;
+  *) echo "unsupported release architecture: ${ALPENGLOW_ARCH}" >&2; exit 1 ;;
+esac
 IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-4096}"
 BOOT_SIZE_MB="${BOOT_SIZE_MB:-2048}"
 STATE_SIZE_MB="${STATE_SIZE_MB:-1024}"

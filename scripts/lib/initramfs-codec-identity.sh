@@ -47,6 +47,7 @@ initramfs_pack() (
   find . -print > "${work}/files" || exit 1
   cpio -o -H newc < "${work}/files" > "${work}/archive" || exit 1
   case "${destination}" in
+    *.gz) gzip -1 < "${work}/archive" > "${work}/compressed" || exit 1 ;;
     *.zst) zstd -6 -T0 < "${work}/archive" > "${work}/compressed" || exit 1 ;;
     *.lz4) lz4 -l -9 -c < "${work}/archive" > "${work}/compressed" || exit 1 ;;
     *) printf 'unsupported initramfs destination: %s\n' "${destination}" >&2; exit 1 ;;

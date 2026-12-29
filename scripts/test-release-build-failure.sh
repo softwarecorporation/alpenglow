@@ -4,6 +4,7 @@ set -eu
 root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/alpenglow-release-test.XXXXXX")"
 trap 'rm -rf "${tmp}"' EXIT
+tmp="$(CDPATH='' cd -- "${tmp}" && pwd)"
 mkdir -p "${tmp}/scripts/lib" "${tmp}/build/native" "${tmp}/bin"
 cp "${root}/scripts/build-release.sh" "${tmp}/scripts/"
 cp "${root}/scripts/lib/initramfs-codec-identity.sh" "${tmp}/scripts/lib/"
@@ -97,6 +98,7 @@ for fail_at in 1 2 3 4 5; do
   printf 0 > "${tmp}/calls"
   status=0
   PATH="${tmp}/bin:${PATH}" PROBE_LOG="${tmp}/calls" PROBE_FAIL_AT="$fail_at" \
+    ARCH=x86_64 DOCKER_PLATFORM=linux/amd64 \
     BUILD_SERVICES=1 OUT_DIR="${tmp}/build/native" ROOT_DIR="${root}" \
     sh -eu "${tmp}/services.sh" > "${tmp}/output" 2>&1 || status=$?
   [ "$status" -eq 71 ] && [ "$(cat "${tmp}/calls")" -eq "$fail_at" ] || {
@@ -105,4 +107,45 @@ for fail_at in 1 2 3 4 5; do
     exit 1
   }
 done
+
+# Exercise the real ARM dispatch through the first userspace build. No Docker,
+# privileged tools or network: the installer only needs an ELF header here.
+cp "${root}/scripts/release-assets.sh" "${root}/scripts/build-aarch64-efi-release.sh" \
+  "${root}/scripts/boot-native.sh" "${tmp}/scripts/"
+for cmd in cpio losetup mcopy mkfs.bcachefs mkfs.vfat sgdisk sudo xorriso zstd; do
+  ln -s curl "${tmp}/bin/${cmd}"
+done
+cat > "${tmp}/bin/cargo" <<'EOF'
+#!/bin/sh
+set -eu
+case " $* " in *' --target aarch64-unknown-linux-musl '*) ;; *) exit 72 ;; esac
+dir="${PROBE_ROOT}/target/aarch64-unknown-linux-musl/release"
+mkdir -p "$dir"
+printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\267\000\001\000\000\000' > "$dir/alpenglow-install"
+dd if=/dev/zero bs=40 count=1 >> "$dir/alpenglow-install" 2>/dev/null
+chmod 755 "$dir/alpenglow-install"
+EOF
+cat > "${tmp}/bin/docker" <<'EOF'
+#!/bin/sh
+echo "$KERNEL_ARCH $KERNEL_PROFILE $WORLD_FILE $ALPENGLOW_REQUIRE_STATE $BUILD_ONLY" >> "$PROBE_LOG"
+printf '%s\n' "$@" >> "$PROBE_LOG"
+exit 71
+EOF
+chmod +x "${tmp}/bin/cargo" "${tmp}/bin/docker"
+for sku in fast potato internet; do
+  : > "${tmp}/calls"
+  status=0
+  PATH="${tmp}/bin:${PATH}" PROBE_ROOT="$tmp" PROBE_LOG="${tmp}/calls" \
+    ALPENGLOW_ARCH=aarch64 ALPENGLOW_EDITION="$sku" \
+    sh "${tmp}/scripts/release-assets.sh" v0.1.625 > "${tmp}/output" 2>&1 || status=$?
+  profile=minimal state=1
+  if [ "$sku" = fast ]; then profile=fast state=0; fi
+  [ "$status" -eq 71 ] && grep -Fxq "aarch64 $profile packages-$sku.txt $state 1" "${tmp}/calls" &&
+    grep -Fxq linux/arm64 "${tmp}/calls" && grep -Fxq "${tmp}/build/cross/aarch64/$sku:/out" "${tmp}/calls" || {
+    echo "$sku: ARM release did not stop at the ARM userspace build (status $status)" >&2
+    cat "${tmp}/output" "${tmp}/calls" >&2
+    exit 1
+  }
+done
+cmp "${tmp}/build/native/vmlinuz" "${tmp}/build/release/vmlinuz"
 echo 'release stops on failure and selects the freshly built initramfs'

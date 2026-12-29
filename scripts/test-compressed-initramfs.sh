@@ -20,8 +20,12 @@ mformat -i "$tmp/disk.img@@1048576" ::
 mmd -i "$tmp/disk.img@@1048576" ::/boot
 printf 'expected initramfs bytes\n' > "$tmp/initramfs.cpio.lz4"
 mcopy -i "$tmp/disk.img@@1048576" "$tmp/initramfs.cpio.lz4" ::/boot/
+mmd -i "$tmp/disk.img@@1048576" ::/EFI ::/EFI/Alpenglow
+printf 'ARM initramfs bytes\n' | gzip > "$tmp/initramfs.cpio.gz"
+mcopy -i "$tmp/disk.img@@1048576" "$tmp/initramfs.cpio.gz" ::/EFI/Alpenglow/
 zstd -q -f "$tmp/disk.img" -o "$tmp/disk.img.zst"
 sh "$root/scripts/check-compressed-initramfs.sh" "$tmp/disk.img.zst" "$tmp/initramfs.cpio.lz4" >/dev/null
+sh "$root/scripts/check-compressed-initramfs.sh" "$tmp/disk.img.zst" "$tmp/initramfs.cpio.gz" /EFI/Alpenglow/initramfs.cpio.gz >/dev/null
 printf 'tampered initramfs bytes\n' > "$tmp/initramfs.cpio.lz4"
 if sh "$root/scripts/check-compressed-initramfs.sh" "$tmp/disk.img.zst" "$tmp/initramfs.cpio.lz4" >"$tmp/error" 2>&1; then
   echo 'compressed image with mismatching initramfs accepted' >&2
