@@ -27,9 +27,11 @@ pub struct Taps {
 impl Taps {
     pub fn new() -> Result<Self> {
         let path = taps_path()?;
-        let taps = if path.exists() {
+        let taps = if path.try_exists()? {
             let raw = std::fs::read_to_string(&path)?;
-            serde_json::from_str(&raw).unwrap_or_default()
+            serde_json::from_str(&raw).map_err(|e| {
+                OilError::Install(format!("corrupt tap state {}: {e}", path.display()))
+            })?
         } else {
             HashMap::new()
         };
