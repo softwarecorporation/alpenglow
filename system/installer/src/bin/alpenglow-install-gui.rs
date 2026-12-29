@@ -646,7 +646,7 @@ fn main() {
                                                         div border border-[#4a3a1a] bg-[#1b150b] text-[#ffb86c] rounded-md px-3 py-1 text-xs
                                                             "{card.reason}"
                                                 else
-                                                    button bg-[#0c0c0c] rounded-xl border border-[#262626] shadow-sm px-4 py-3 flex flex-row items-center gap-4 when:{card.selected}="border-2 border-[#bd93f9]" @click={cx.listener(move |this, _: &ClickEvent, _, cx| this.select_disk(card.index, cx))}
+                                                    button bind:id={("installer-disk", card.index)} bg-[#0c0c0c] rounded-xl border border-[#262626] shadow-sm px-4 py-3 flex flex-row items-center gap-4 class:border-2={card.selected} class:border-[#bd93f9]={card.selected} @click={cx.listener(move |this, _: &ClickEvent, _, cx| this.select_disk(card.index, cx))}
                                                         div bg-[#1c1c1f] rounded-lg w-12 h-9 flex items-center justify-center
                                                             div bg-[#6a6a6a] rounded-full w-2 h-2
                                                         div flex flex-col gap-1 flex-1
