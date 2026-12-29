@@ -31,6 +31,9 @@ mod tests {
         assert_eq!(cache_key(""), "");
         assert_eq!(cache_key("../../etc/passwd"), "------etc-passwd");
         assert_eq!(cache_key("foo/bar\\baz"), "foo-bar-baz");
+        assert_eq!(cache_key("café"), "café");
+        assert_eq!(cache_key("漢字"), "漢字");
+        assert_eq!(cache_key("hello🚀world"), "hello-world");
     }
 
     #[test]
@@ -63,5 +66,39 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(future_time))
             .unwrap();
         assert!(!is_cache_fresh(tmp.path()));
+    }
+
+    #[test]
+    fn test_is_cache_fresh_directory() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        assert!(is_cache_fresh(tmp_dir.path()));
+    }
+
+    #[test]
+    fn test_is_cache_fresh_exact_boundary() {
+        let tmp = NamedTempFile::new().unwrap();
+        let exact_time = SystemTime::now() - Duration::from_secs(24 * 3600);
+        tmp.as_file()
+            .set_times(std::fs::FileTimes::new().set_modified(exact_time))
+            .unwrap();
+        assert!(!is_cache_fresh(tmp.path()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_is_cache_fresh_metadata_error() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let file_path = tmp_dir.path().join("file");
+        std::os::unix::fs::symlink("file", &file_path).unwrap();
+
+        assert!(std::fs::symlink_metadata(&file_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let error = std::fs::metadata(&file_path).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        #[cfg(target_os = "linux")]
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+        assert!(!is_cache_fresh(&file_path));
     }
 }

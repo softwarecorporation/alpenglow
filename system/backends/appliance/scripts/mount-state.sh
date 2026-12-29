@@ -1,6 +1,7 @@
 #!/bin/sh
 # Alpenglow mount-state script
 # Mounts persistent state partition by label or kernel arg.
+# Live installer boots do not require a persistent state partition.
 #
 # Encrypted /state (optional LUKS path):
 #   alpenglow.state.encrypted=1  — require LUKS open before bcachefs mount
@@ -14,6 +15,7 @@ STATE_ENCRYPTED=""
 STATE_KEY=""
 for arg in $(cat /proc/cmdline 2>/dev/null); do
   case "${arg}" in
+    alpenglow.live=1) echo "live boot: persistent state is not required"; exit 0 ;;
     alpenglow.state=*) STATE_DEV="${arg#alpenglow.state=}" ;;
     alpenglow.state.encrypted=*) STATE_ENCRYPTED="${arg#alpenglow.state.encrypted=}" ;;
     alpenglow.state.key=*) STATE_KEY="${arg#alpenglow.state.key=}" ;;
@@ -28,10 +30,24 @@ valid_key_path() {
   esac
 }
 
+# GPT partition name from sysfs: needs neither udev nor blkid support for
+# bcachefs. Release images name the state partition alpenglow-state.
+partname_dev() {
+  for uevent in "${SYSFS_BLOCK:-/sys/class/block}"/*/uevent; do
+    [ -r "${uevent}" ] || continue
+    if grep -Fxq "PARTNAME=$1" "${uevent}"; then
+      dev="$(sed -n 's/^DEVNAME=//p' "${uevent}")"
+      [ -n "${dev}" ] && { echo "/dev/${dev}"; return 0; }
+    fi
+  done
+  return 1
+}
+
 state_block_dev() {
   spec="$1"
   case "${spec}" in
-    LABEL=*) blkid -L "${spec#LABEL=}" 2>/dev/null || true ;;
+    LABEL=*) blkid -c /dev/null -L "${spec#LABEL=}" 2>/dev/null | grep . || partname_dev "${spec#LABEL=}" || true ;;
+    PARTLABEL=*) partname_dev "${spec#PARTLABEL=}" || true ;;
     /dev/*) echo "${spec}" ;;
     *) echo "${spec}" ;;
   esac
@@ -39,7 +55,7 @@ state_block_dev() {
 
 state_is_luks() {
   dev="$1"
-  [ -n "${dev}" ] && [ "$(blkid -o value -s TYPE "${dev}" 2>/dev/null)" = "crypto_LUKS" ]
+  [ -n "${dev}" ] && [ "$(blkid -p -o value -s TYPE "${dev}" 2>/dev/null)" = "crypto_LUKS" ]
 }
 
 open_luks_state() {
@@ -63,7 +79,7 @@ open_luks_state() {
   fi
 
   if [ "${need_open}" -eq 0 ]; then
-    echo "${spec}"
+    echo "${dev}"
     return 0
   fi
 
@@ -101,7 +117,7 @@ if ! grep -q ' /state ' /proc/mounts 2>/dev/null; then
     mount_spec="LABEL=alpenglow-state"
   fi
   mount_dev="$(open_luks_state "${mount_spec}")" || exit 1
-  mount -t bcachefs -o rw,nosuid,nodev "${mount_dev}" /state 2>/dev/null || { echo "bcachefs state mount failed: ${mount_dev}" >&2; exit 1; }
+  mount -t bcachefs -o rw,nosuid,nodev "${mount_dev}" /state || { echo "bcachefs state mount failed: ${mount_dev}" >&2; exit 1; }
 fi
 
 # Create state directories and bind them into the live filesystem.

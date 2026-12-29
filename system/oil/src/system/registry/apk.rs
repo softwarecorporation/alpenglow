@@ -44,7 +44,7 @@ impl ApkRegistry {
         let dir = home.join(".oil").join("cache").join("system");
         std::fs::create_dir_all(&dir)?;
         Ok(dir.join(format!(
-            "apk-{}-{}-{}.json.gz",
+            "apk-v2-{}-{}-{}.json.gz",
             cache_key(&self.mirror),
             cache_key(&self.branch),
             cache_key(&self.arch)
@@ -295,7 +295,7 @@ fn parse_apk_stanza(
                 for dep in val.split_whitespace() {
                     let dname = super::parse_dep_name(dep);
                     if !dname.is_empty() && !dname.starts_with('!') {
-                        depends.push(dname.to_string());
+                        depends.push(dep.to_string());
                     }
                 }
             }
@@ -303,7 +303,7 @@ fn parse_apk_stanza(
                 for prov in val.split_whitespace() {
                     let pname = super::parse_dep_name(prov);
                     if !pname.is_empty() {
-                        provides.push(pname.to_string());
+                        provides.push(prov.to_string());
                     }
                 }
             }
@@ -479,7 +479,44 @@ mod tests {
         let pkg = &packages[0];
         assert_eq!(pkg.name, "ripgrep");
         assert_eq!(pkg.version, "14.1.1-r0");
-        assert_eq!(pkg.provides, vec!["rg"]);
+        assert_eq!(pkg.provides, vec!["rg=14.1.1-r0"]);
+    }
+
+    #[test]
+    fn parse_apkindex_preserves_dependency_and_provide_versions() {
+        let packages = parse_apkindex(
+            "P:app\nV:1\nD:runtime>=2 api~1.0 !conflicting\np:virtual=3\n\n",
+            "https://dl-cdn.alpinelinux.org/alpine",
+            "v3.20",
+            "community",
+            "x86_64",
+        );
+        assert_eq!(packages[0].depends, ["runtime>=2", "api~1.0"]);
+        assert_eq!(packages[0].provides, ["virtual=3"]);
+    }
+
+    #[test]
+    fn cache_namespace_does_not_reuse_indexes_with_stripped_constraints() {
+        let _home = crate::test_support::IsolatedHome::new();
+        let registry = ApkRegistry::new("https://attacker.example/alpine", "v3.20");
+        let path = registry.cache_path().expect("cache path");
+        let legacy = path.with_file_name(format!(
+            "apk-{}-{}-{}.json.gz",
+            cache_key(&registry.mirror),
+            cache_key(&registry.branch),
+            cache_key(&registry.arch)
+        ));
+        let packages = parse_apkindex(
+            "P:app\nV:1\nD:runtime\n\n",
+            "https://dl-cdn.alpinelinux.org/alpine",
+            "v3.20",
+            "community",
+            "x86_64",
+        );
+        write_cache(&legacy, &packages).expect("write legacy cache");
+        let error = registry.load().expect_err("old indexes must be fetched again");
+        assert!(error.to_string().contains("download host not allowed"));
+        assert!(legacy.exists());
     }
 
     #[test]
@@ -543,6 +580,63 @@ mod tests {
     }
 
     #[test]
+    fn refresh_clears_cache_and_attempts_load() {
+        use crate::test_support::IsolatedHome;
+        let _home = IsolatedHome::new();
+        // Use an invalid host so load() fails, but we can still verify
+        // that the cache files were cleared before load() was called.
+        let registry = ApkRegistry::new("https://attacker.example/alpine", "v3.20");
+        let cache_path = registry.cache_path().expect("cache path");
+
+        std::fs::write(&cache_path, "dummy cache").unwrap();
+        let uncompressed = cache_path.with_extension("");
+        std::fs::write(&uncompressed, "dummy uncompressed").unwrap();
+
+        assert!(cache_path.exists());
+        assert!(uncompressed.exists());
+
+        let err = registry.refresh().unwrap_err();
+        assert!(!cache_path.exists());
+        assert!(!uncompressed.exists());
+        assert!(err.to_string().contains("download host not allowed"));
+    }
+
+    #[test]
+    fn refresh_bypasses_valid_cache() {
+        use crate::test_support::IsolatedHome;
+        let _home = IsolatedHome::new();
+        // Use a disallowed URL so load() will fail quickly rather than hitting the network
+        let registry = ApkRegistry::new("https://attacker.example/alpine", "v3.20");
+        let cache_path = registry.cache_path().expect("cache path");
+
+        let packages = [PackageMetadata {
+            name: "testpkg".into(),
+            version: "1.0".into(),
+            description: "test".into(),
+            // Safe URL so it would be loaded if we didn't clear the cache
+            download_url: "https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/testpkg-1.0.apk".into(),
+            sha256: None,
+            installed_size: 0,
+            depends: Vec::new(),
+            provides: Vec::new(),
+        }];
+
+        write_cache(&cache_path, &packages).expect("write cache");
+        assert!(cache_path.exists());
+
+        // if we just loaded, it would return the packages
+        let loaded = registry.load().expect("load from cache");
+        assert_eq!(loaded.len(), 1);
+
+        // refresh should clear the cache and then call load()
+        // load() will now fail because the network URL is attacker.example and not in cache
+        let err = registry.refresh().expect_err("should fail after clearing cache");
+
+        assert!(!cache_path.exists(), "cache should be deleted");
+        assert!(err.to_string().contains("download host not allowed"), "should try to fetch from network and fail due to security check");
+    }
+
+    #[test]
     fn load_skips_poisoned_cache_with_disallowed_urls() {
         use crate::test_support::IsolatedHome;
         let _home = IsolatedHome::new();
@@ -572,7 +666,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("failed to create cache directory");
         let path = dir.path().join("apk.json.gz");
         let packages = parse_apkindex(
-            "P:ripgrep\nV:14.1.1-r0\nT:Search tool\nI:12345\n\n",
+            "P:ripgrep\nV:14.1.1-r0\nT:Search tool\nI:12345\nD:runtime>=2\np:rg=14.1.1-r0\n\n",
             "https://example.com/alpine",
             "v3.21",
             "community",
@@ -584,5 +678,7 @@ mod tests {
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].name, packages[0].name);
         assert_eq!(cached[0].download_url, packages[0].download_url);
+        assert_eq!(cached[0].depends, ["runtime>=2"]);
+        assert_eq!(cached[0].provides, ["rg=14.1.1-r0"]);
     }
 }

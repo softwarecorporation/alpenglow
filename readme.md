@@ -74,12 +74,12 @@ KERNEL_BUILD=1 ./scripts/boot-native.sh
 | Init | dinit | Parallel dependency graph, both modes |
 | Userland | toybox (838KB), oksh | Static musl. Desktop Alpenglowed currently uses an isolated glibc graphics path |
 | Package mgr | Oil | APK-compatible, standalone binary |
-| Kernel | Tracks kernel.org latest stable + Rust modules | CONFIG_RUST=y, alpenglow_core.ko |
+| Kernel | Tracks kernel.org latest stable, CONFIG_RUST=y | Appliance kernels have CONFIG_MODULES off, so the out-of-tree `alpenglow_core.ko` (system/kernel-modules) is a separate artifact that they cannot load |
 | Kernel ctrl | kernelctl (Zig, 89KB) | Static, µs-scale startup |
 | Network | netd (Zig), udhcpc, iwd | Zero-external-deps netd |
 | Root FS | erofs/squashfs immutable image loaded into RAM. bcachefs for `/home` and mutable state |
-| Desktop | Wayland + Smithay target via [Alpenglowed](https://github.com/tschk/alpenglowed) | Default graphical session. [Soliloquy](https://github.com/tschk/soliloquy) `sold` is an optional session for the internet role |
-| Security | AppArmor, read-only root (optional) | Hardened by default |
+| Desktop | Wayland + Smithay target via [Alpenglowed](https://github.com/softwarecorporation/alpenglowed) | Default graphical session. [Soliloquy](https://github.com/softwarecorporation/soliloquy) `sold` is an optional session for the internet role |
+| Security | Landlock, no loadable kernel modules, immutable RAM root, locked root, key-only SSH | AppArmor and module signing are not shipped: kernels are built without module support, and AppArmor would need a parser and profiles the image does not carry |
 | Audio | ALSA + PipeWire |
 | Kernel | kernel.org latest stable with CONFIG_RUST=y |
 
@@ -103,16 +103,18 @@ Kernel configs live at `system/backends/appliance/kernel/`.
 
 ## Editions
 
-Public SKUs: `potato` (small OS: old `fast` + `minimal`), `desktop`, `internet`. Default is `potato`. `fast` and `minimal` are aliases for `potato`. `standard` is `potato` plus toolchain. Matrix, aliases, and asset names: [docs/editions-and-roles.md](docs/editions-and-roles.md).
+Public SKUs: `fast` (zero-overhead: FAST kernel, Zig init, no `/state` compression, snapshots or kernel policy), `potato` (small general-purpose OS), `desktop`, `internet`. Default is `potato`. `minimal` is an alias for `potato`. `standard` is `potato` plus toolchain. Matrix, aliases, and asset names: [docs/editions-and-roles.md](docs/editions-and-roles.md).
 
 ## Performance
+
+`fast` vs `potato` measured 2026-10-28 (x86_64 kernels, QEMU TCG on an arm64 Mac, `scripts/bench-boot.sh`, n=12): `fast` median **2590 ms** to login, 5891072 B kernel with embedded initramfs, 37 MB used at login; `potato` median **3335 ms**, 9528320 B, 42 MB. Details and `/state` compression/snapshot costs: [docs/editions-and-roles.md](docs/editions-and-roles.md).
 
 Public SKUs measured 2026-08-26 on a Cloud Agent (Linux 6.12.94+ x86_64, QEMU 8.2.2 **TCG**; nested KVM serial was empty and discarded). Full table: [docs/editions-and-roles.md](docs/editions-and-roles.md).
 
 | SKU | Boot to login | Kernel | Initramfs |
 |-----|---------------|--------|-----------|
 | `potato` | **1017 ms** (`scripts/bench-boot.sh` `ACCEL=tcg MACHINE=pc`; q35 1018 ms) | 8610816 B | 3718491 B |
-| FAST slim (same guest, not a fourth SKU) | **1017 ms** median (`1016 / 1017 / 1017` pc embedded; q35 `1118 / 1017 / 1017`; `MEMORY_MB=512` `1018 / 1017 / 1016`) | 7222272 B | 2313448 B |
+| FAST slim (same guest; now the `fast` SKU) | **1017 ms** median (`1016 / 1017 / 1017` pc embedded; q35 `1118 / 1017 / 1017`; `MEMORY_MB=512` `1018 / 1017 / 1016`) | 7222272 B | 2313448 B |
 | `desktop` | not booted (needs Docker for alpenglowed) | not built | not built |
 | `internet` | not booted (minimal kernel not rebuilt) | — | 3716444 B compose, no `sold` |
 
@@ -169,9 +171,15 @@ Desktop runtime does not ship the system LLVM/Clang compiler toolchain; use `BUI
 
 Alpenglow has one root model:
 
-**Immutable rootfs** — boot from initramfs, load the OS into RAM, and keep state on a persistent bcachefs partition. `/home`, browser profiles, package state, logs, and caches bind from `/state`; the system image stays immutable. Target: potato, desktop, and internet builds.
+**Immutable rootfs** — boot from initramfs, load the OS into RAM, and keep state on a persistent bcachefs partition. `/home`, browser profiles, package state, logs, and caches bind from `/state`; the system image stays immutable. Target: potato, desktop, and internet builds; `fast` boots diskless with no optional `/state` features.
 
-**Desktop** — `BUILD_PROFILE=desktop` adds the graphical stack and [Alpenglowed](https://github.com/tschk/alpenglowed) desktop environment on top of the immutable rootfs model. It is separate from `standard`; it is not a normal root-on-disk mode. Alpenglowed is a Wayland client on Cage. Smithay `--compositor` is experimental and is not built into the image.
+**Packages** — `oil install` puts packages under `/opt/oil`, which images bind from `/state/oil`, so installs (and Oil's database) survive reboots and are covered by `/state` snapshots. `oil system sync` repairs missing files and interrupted installs using the recorded package version. If the index no longer carries that version, sync reports the failure instead of upgrading. Packages are verified against Alpine's signing keys; `OIL_INSECURE_NO_VERIFY=1` is only for unsigned local packages.
+
+**Upgrading Oil** — If you still have `~/.oil/installed.json` and no inventory under `/opt/oil`, review a trusted copy and remove entries for other destinations. Run `oil system import-inventory FILE` on that copy, then `oil system sync`. The import requires a file owned by the inventory owner with no group or other write access. It discards old paths, marks packages for repair, and refuses to overwrite an existing inventory.
+
+**First boot** — root ships locked. The first console login sets its password, kept on `/state`. SSH (dropbear) is key-only. On potato and internet, add keys to `/root/.ssh/authorized_keys`; it and the host keys live on `/state` once it is mounted; the desktop image refuses root over SSH and reads `~/.ssh` instead.
+
+**Desktop** — `BUILD_PROFILE=desktop` adds the graphical stack and [Alpenglowed](https://github.com/softwarecorporation/alpenglowed) desktop environment on top of the immutable rootfs model. It is separate from `standard`; it is not a normal root-on-disk mode. Alpenglowed is a Wayland client on Cage. Smithay `--compositor` is experimental and is not built into the image.
 
 ## Services
 
@@ -180,7 +188,7 @@ Alpenglow has one root model:
 | SSH (dropbear) | ✅ | ✅ | ✅ | dinit |
 | NTP (chronyd) | ✅ | ✅ | ✅ | dinit |
 | DNS cache (dnsmasq) | ✅ | ✅ | ✅ | dinit |
-| Logging (syslogd) | ✅ | ✅ | ✅ | dinit |
+| Logging (syslogd) | partial | not in x86 images yet | ✅ | dinit |
 | DHCP networking | ✅ | ✅ | ✅ | dinit |
 | WiFi (iwd) | ✅ | optional | ✅ | dinit |
 | Wayland + Alpenglowed | ✅ | optional | ✅ | dinit |

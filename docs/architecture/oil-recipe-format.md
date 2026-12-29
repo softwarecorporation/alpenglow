@@ -86,9 +86,9 @@ oil install-recipe system/oil/recipes/dinit.yml --dry-run   # preview only
 `install-recipe` loads the `.yml` file, converts it to a `PackageMetadata`,
 and runs it through the exact same download/verify/extract path
 (`install_package()`) that `oil install <name>` uses for registry packages.
-It also records the install in the same `~/.oil/installed.json` state file,
-so `oil uninstall`/`oil upgrade`/`oil outdated` all see recipe-installed
-packages too.
+Oil records the install in `var/lib/oil/installed.json` under the recipe's
+resolved destination. Only recipes installed into the package root share
+the inventory used by `oil uninstall`, `oil upgrade`, and `oil outdated`.
 
 ## Build steps: current scope
 

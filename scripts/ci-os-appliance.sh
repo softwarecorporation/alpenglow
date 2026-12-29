@@ -66,6 +66,12 @@ assert_file scripts/build.sh
 sh -n scripts/build.sh || fail "syntax: scripts/build.sh"
 assert_file scripts/build-release.sh
 sh -n scripts/build-release.sh || fail "syntax: scripts/build-release.sh"
+sh scripts/test-release-build-failure.sh
+sh scripts/test-release-loop-safety.sh
+sh scripts/test-toybox-safety.sh
+sh scripts/test-release-architecture.sh
+sh scripts/test-compressed-initramfs.sh
+sh scripts/test-aarch64-desktop-boot.sh
 
 # Rust crates compile
 cargo check 2>/dev/null || echo "warning: cargo check failed (expected outside Linux)"
@@ -86,7 +92,7 @@ assert_not_contains system/backends/appliance/scripts/alpenglow-session-start 'r
 assert_not_contains scripts/boot-native.sh 'alpenglowed-bin --compositor'
 assert_not_contains scripts/build-aarch64-desktop.sh 'alpenglowed --compositor'
 assert_contains system/backends/appliance/scripts/build-alpenglowed-glibc.sh 'cargo build --release --no-default-features'
-assert_contains system/backends/appliance/scripts/build-alpenglowed-glibc.sh 'cargo build --release '
+assert_contains system/backends/appliance/scripts/build-alpenglowed-glibc.sh 'cargo build --release( |$)'
 assert_contains system/backends/appliance/scripts/build-alpenglowed-glibc.sh 'compositor)'
 assert_contains system/backends/appliance/packages-runtime.txt '^alpenglowed$'
 assert_not_contains system/backends/appliance/packages-standard.txt '^alpenglowed$'
@@ -112,6 +118,12 @@ assert_contains system/appliance/filesystems/state-mounts.json '"target": "/home
 assert_contains system/appliance/filesystems/state-mounts.json '"target": "/var/lib/alpenglow"'
 assert_contains system/appliance/filesystems/state-mounts.json '"format": "bcachefs"'
 sh scripts/test-mount-state-paths.sh
+# Release images: fail-fast build, and rootfs contents per editions.toml.
+sh -n scripts/check-release-rootfs.sh
+sh scripts/test-build-release-failfast.sh
+sh scripts/test-release-rootfs.sh
+sh scripts/test-alpenglowed-build-readonly.sh
+sh scripts/test-initramfs-root-mount.sh
 
 # Generate appliance rootfs and validate it
 tmp_root="$(mktemp -d)"
@@ -134,12 +146,16 @@ sh -n scripts/test-initramfs-codec-identity.sh
 sh scripts/test-initramfs-codec-identity.sh
 assert_file scripts/test-bench-boot.sh
 sh -n scripts/test-bench-boot.sh
+sh -n scripts/ci-kernel.sh
 sh scripts/test-bench-boot.sh
 assert_file scripts/test-arm64-kernel-image.sh
 sh -n scripts/test-arm64-kernel-image.sh
 sh scripts/test-arm64-kernel-image.sh
 sh -n scripts/build-aarch64-efi-release.sh
 sh -n scripts/release-assets.sh
+sh -n scripts/verify-release-assets.sh
+sh -n scripts/upload-release-assets.sh
+sh scripts/test-verify-release-assets.sh
 assert_contains scripts/release-assets.sh 'build/sysroots'
 assert_contains scripts/build-aarch64-efi-release.sh 'docker image prune -af'
 

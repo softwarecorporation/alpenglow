@@ -27,10 +27,10 @@ Early-stage; not production-hardened for arbitrary deployments.
 | Shell (appliance) | oksh |
 | Shell (v86 browser demo) | bash (demo initramfs only) |
 | Kernel | Profiles: `fast`, `minimal`, `desktop` — see `system/backends/appliance/kernel/` |
-| Desktop | `BUILD_PROFILE=desktop` + [Alpenglowed](https://github.com/tschk/alpenglowed) (Wayland/Smithay) |
+| Desktop | `BUILD_PROFILE=desktop` + [Alpenglowed](https://github.com/softwarecorporation/alpenglowed) (Wayland/Smithay) |
 | Arch | x86_64 primary; branches for aarch64, riscv64, RK3566 |
 
-**Public SKUs** (`ALPENGLOW_EDITION`, default `potato`): `potato` (small OS: old fast + minimal), `desktop`, `internet`. Matrix and dated measurements: `docs/editions-and-roles.md`.
+**Public SKUs** (`ALPENGLOW_EDITION`, default `potato`): `fast` (zero-overhead: FAST kernel, Zig init, nothing optional), `potato` (small general-purpose OS), `desktop`, `internet`. Matrix and dated measurements: `docs/editions-and-roles.md`.
 
 **Build profiles** (`BUILD_PROFILE`): `minimal` (boot + SSH + time + logs), `standard` (+ tooling), `desktop` (+ graphics stack). Prefer `ALPENGLOW_EDITION` over hand-setting `BUILD_PROFILE` for release-shaped builds.
 
@@ -83,6 +83,8 @@ Release tags use `v0.1.<git rev-list --count HEAD>`.
 | Rust | `scripts/ci-rust-core.sh` |
 | Zig | `scripts/ci-zig.sh` |
 | Appliance contract | `scripts/ci-os-appliance.sh` |
+| Kernel config + bcachefs graft (every push, 1m40s measured) | `scripts/ci-kernel.sh config` |
+| Potato bzImage (kernel-path changes only, 10m04s cold ccache) | `scripts/ci-kernel.sh build` (`.github/workflows/kernel-build.yml`) |
 | Boot bench | `scripts/bench-boot.sh` (needs image) |
 
 ## SSH lab hosts (optional)

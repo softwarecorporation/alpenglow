@@ -55,6 +55,8 @@ valid_image_path() {
 
 valid_state_path() {
   case "$1" in
+    PARTLABEL=|PARTLABEL=*[!a-zA-Z0-9._-]*) return 1 ;;
+    PARTLABEL=*) return 0 ;;
     LABEL=alpenglow-state|/dev/*) return 0 ;;
     *) return 1 ;;
   esac
@@ -135,10 +137,23 @@ find_image() {
   echo ""
 }
 
+# GPT names are available before udev, including for encrypted state.
+partname_dev() {
+  for uevent in "${SYSFS_BLOCK:-/sys/class/block}"/*/uevent; do
+    [ -r "${uevent}" ] || continue
+    if grep -Fxq "PARTNAME=$1" "${uevent}"; then
+      dev="$(sed -n 's/^DEVNAME=//p' "${uevent}")"
+      [ -n "${dev}" ] && { echo "/dev/${dev}"; return 0; }
+    fi
+  done
+  return 1
+}
+
 state_block_dev() {
   spec="$1"
   case "${spec}" in
     LABEL=*) blkid -L "${spec#LABEL=}" 2>/dev/null || true ;;
+    PARTLABEL=*) partname_dev "${spec#PARTLABEL=}" || true ;;
     /dev/*) echo "${spec}" ;;
     *) echo "${spec}" ;;
   esac
@@ -199,8 +214,10 @@ fi
 
 echo "Alpenglow: mounting ${ROOT_IMAGE}..."
 case "${ROOT_IMAGE}" in
-  *.erofs)     mount -t erofs -o ro,nodev "${ROOT_IMAGE}" /mnt/root ;;
-  *.squashfs)  mount -t squashfs -o ro,nodev "${ROOT_IMAGE}" /mnt/root ;;
+  *.erofs)     mount -t erofs -o ro,nodev "${ROOT_IMAGE}" /mnt/root ||
+    rescue_or_halt "Alpenglow: immutable root mount failed: ${ROOT_IMAGE}" ;;
+  *.squashfs)  mount -t squashfs -o ro,nodev "${ROOT_IMAGE}" /mnt/root ||
+    rescue_or_halt "Alpenglow: immutable root mount failed: ${ROOT_IMAGE}" ;;
   *) rescue_or_halt "Alpenglow: unsupported root image type: ${ROOT_IMAGE}" ;;
 esac
 

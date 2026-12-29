@@ -3,13 +3,10 @@
 //! A raw image carries its backup partition table at the end of the *image*. Written onto a
 //! bigger disk that leaves the backup in the middle of the disk, which Linux warns about and
 //! some firmware and tools reject. This is the same fix as `sgdisk -e`, and only that: it
-//! touches headers, never partitions, and does nothing unless the existing table is fully valid.
+//! touches headers, never partitions, and checks the primary header and entries before writing.
 
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
-
-use crate::InstallError;
 
 const SECTOR: u64 = 512;
 const SIGNATURE: &[u8; 8] = b"EFI PART";
@@ -64,13 +61,16 @@ fn read_sector<T: Read + Seek>(dev: &mut T, lba: u64) -> io::Result<[u8; SECTOR 
 
 /// Does the work on any seekable device of `disk_len` bytes. `image_len` is how many bytes the
 /// image occupies; the new backup must start beyond it.
-pub fn relocate_in<T: Read + Write + Seek>(
+fn relocate_in<T: Read + Write + Seek>(
     dev: &mut T,
     disk_len: u64,
     image_len: u64,
 ) -> io::Result<GptOutcome> {
     if disk_len < 4 * SECTOR {
         return skipped("the disk is too small");
+    }
+    if image_len < 2 * SECTOR || image_len > disk_len {
+        return skipped("the image cannot contain a complete GPT header on this disk");
     }
     let primary = read_sector(dev, 1)?;
     if &primary[0..8] != SIGNATURE {
@@ -100,6 +100,10 @@ pub fn relocate_in<T: Read + Write + Seek>(
     }
     let entries_len = count * entry_size;
     let entries_sectors = entries_len.div_ceil(SECTOR);
+    // Never read stale sectors past the verified image or multiply an unchecked LBA.
+    if entries_lba < 2 || entries_lba > (image_len / SECTOR).saturating_sub(entries_sectors) {
+        return skipped("the primary GPT entries lie outside the image");
+    }
 
     let mut entries = vec![0u8; entries_len as usize];
     dev.seek(SeekFrom::Start(entries_lba * SECTOR))?;
@@ -171,45 +175,25 @@ pub fn relocate_in<T: Read + Write + Seek>(
     })
 }
 
-/// Logical sector size of an open device: 512 for regular files.
-#[cfg(unix)]
-fn logical_sector_size(file: &std::fs::File) -> u64 {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::FileTypeExt;
-    const BLKSSZGET: u32 = 0x1268;
-    let is_block = file
-        .metadata()
-        .map(|metadata| metadata.file_type().is_block_device())
-        .unwrap_or(false);
-    if !is_block {
-        return SECTOR;
+/// Moves the backup GPT on the still-open, verified target to the end of the disk, then syncs.
+pub(crate) fn relocate_backup_gpt(file: &mut File, image_len: u64) -> io::Result<GptOutcome> {
+    // Logical sector size is 512 for regular files. Never assume that for a block device.
+    #[cfg(target_os = "linux")]
+    if crate::is_block_device(&file.metadata()?) {
+        use std::os::fd::AsRawFd;
+        const BLKSSZGET: u32 = 0x1268;
+        let mut size: libc::c_int = 0;
+        // SAFETY: BLKSSZGET writes one int to the provided pointer on this open descriptor.
+        let result = unsafe { libc::ioctl(file.as_raw_fd(), BLKSSZGET as _, &mut size) };
+        if result != 0 || size <= 0 {
+            return skipped("could not determine the disk sector size");
+        }
+        if size as u64 != SECTOR {
+            return skipped(&format!("the disk has {size}-byte sectors"));
+        }
     }
-    let mut size: libc::c_int = 0;
-    let result = unsafe { libc::ioctl(file.as_raw_fd(), BLKSSZGET as _, &mut size) };
-    if result == 0 && size > 0 {
-        size as u64
-    } else {
-        SECTOR
-    }
-}
-
-#[cfg(not(unix))]
-fn logical_sector_size(_file: &std::fs::File) -> u64 {
-    SECTOR
-}
-
-/// Moves the backup GPT on `target` (already holding `image_len` bytes of image) to the end of
-/// the disk, then syncs.
-pub fn relocate_backup_gpt(target: &Path, image_len: u64) -> Result<GptOutcome, InstallError> {
-    let mut file = OpenOptions::new().read(true).write(true).open(target)?;
     let disk_len = file.seek(SeekFrom::End(0))?;
-    let sector = logical_sector_size(&file);
-    if sector != SECTOR {
-        return Ok(GptOutcome::Skipped(format!(
-            "the disk has {sector}-byte sectors"
-        )));
-    }
-    let outcome = relocate_in(&mut file, disk_len, image_len)?;
+    let outcome = relocate_in(file, disk_len, image_len)?;
     file.sync_all()?;
     Ok(outcome)
 }
@@ -439,9 +423,22 @@ mod tests {
         let mut disk = image[..(4096 * SECTOR) as usize].to_vec();
         let before = disk.clone();
         let len = disk.len() as u64;
-        let outcome = relocate_in(&mut Cursor::new(&mut disk), len, 0).unwrap();
+        let outcome = relocate_in(&mut Cursor::new(&mut disk), len, len).unwrap();
         assert!(matches!(outcome, GptOutcome::Skipped(_)), "{outcome:?}");
         assert_eq!(disk, before);
+    }
+
+    #[test]
+    fn old_gpt_data_beyond_the_verified_image_is_ignored() {
+        let image = build_gpt(8192);
+        let mut disk = enlarge(&image, 16384);
+        let before = disk.clone();
+        let len = disk.len() as u64;
+        for written in [SECTOR, 2 * SECTOR] {
+            let outcome = relocate_in(&mut Cursor::new(&mut disk), len, written).unwrap();
+            assert!(matches!(outcome, GptOutcome::Skipped(_)), "{outcome:?}");
+            assert_eq!(disk, before);
+        }
     }
 
     #[test]
@@ -451,7 +448,8 @@ mod tests {
         let image = build_gpt(4096);
         let disk = enlarge(&image, 10000);
         std::fs::write(&path, &disk).unwrap();
-        let outcome = relocate_backup_gpt(&path, image.len() as u64).unwrap();
+        let mut file = File::options().read(true).write(true).open(&path).unwrap();
+        let outcome = relocate_backup_gpt(&mut file, image.len() as u64).unwrap();
         assert_eq!(
             outcome,
             GptOutcome::Moved {

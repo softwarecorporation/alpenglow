@@ -20,8 +20,8 @@ fn main() {
         can_continue, check_image, human_size, is_root, page_count, page_range, Readiness, Step,
     };
     use alpenglow_installer::{
-        gpt::{relocate_backup_gpt, GptOutcome},
-        install_image_verified, parse_install_args, InstallPhase, InstallProgress,
+        gpt::GptOutcome, inspect_install_disk, install_image_to_disk_verified, parse_install_args,
+        DiskIdentity, InstallPhase, InstallProgress,
     };
     use crepuscularity_gpui::prelude::*;
     use crepuscularity_gpui::{application, bounds, point, size, App, ClickEvent};
@@ -37,11 +37,11 @@ fn main() {
         source: PathBuf,
         image: Result<u64, String>,
         is_root: bool,
-        forced_target: Option<PathBuf>,
         disks: Vec<DiskChoice>,
         disk_page: usize,
-        target: Option<PathBuf>,
-        confirmed: bool,
+        target: Option<DiskIdentity>,
+        confirmation: String,
+        input_focus: gpui::FocusHandle,
         status: String,
         run: Arc<Mutex<InstallRun>>,
         progress: Option<InstallProgress>,
@@ -52,11 +52,21 @@ fn main() {
 
     #[derive(Clone)]
     struct DiskChoice {
-        path: PathBuf,
+        identity: DiskIdentity,
         name: String,
-        title: String,
-        size: String,
         in_use: Option<InUse>,
+    }
+
+    fn disk_detail(disk: &DiskIdentity) -> String {
+        format!(
+            "{} · {}",
+            format_disk_size(disk.size_bytes / 512),
+            if disk.removable {
+                "Removable"
+            } else {
+                "Not removable"
+            }
+        )
     }
 
     #[derive(Default)]
@@ -90,18 +100,18 @@ fn main() {
     }
 
     impl InstallerView {
-        fn new(source: PathBuf, target: Option<PathBuf>) -> Self {
+        fn new(source: PathBuf, cx: &mut gpui::Context<Self>) -> Self {
             let image = check_image(&source);
             let mut view = Self {
                 step: Step::Welcome,
                 source,
                 image,
                 is_root: is_root(),
-                forced_target: target.clone(),
                 disks: Vec::new(),
                 disk_page: 0,
-                target,
-                confirmed: false,
+                target: None,
+                confirmation: String::new(),
+                input_focus: cx.focus_handle(),
                 status: String::new(),
                 run: Arc::new(Mutex::new(InstallRun::default())),
                 progress: None,
@@ -110,33 +120,18 @@ fn main() {
                 gpt_note: None,
             };
             view.disks = view.list_disks();
-            let target_busy = view.target_disk().is_some_and(|disk| disk.in_use.is_some());
-            if target_busy {
-                view.target = None;
-            }
             view
         }
 
-        /// The disk named on the command line (if any) first, then what /sys/block reports.
+        /// Only offer inspected whole disks from /sys/block, never a command-line preselection.
         fn list_disks(&self) -> Vec<DiskChoice> {
             let busy = disks_in_use(&self.source);
             let mut disks = discover_disks();
-            if let Some(path) = &self.forced_target {
-                if !disks.iter().any(|disk| &disk.path == path) {
-                    disks.insert(
-                        0,
-                        DiskChoice {
-                            path: path.clone(),
-                            name: disk_name(path).unwrap_or_else(|| path.display().to_string()),
-                            title: "Selected target".to_string(),
-                            size: "given on the command line".to_string(),
-                            in_use: None,
-                        },
-                    );
-                }
-            }
             for disk in &mut disks {
-                disk.in_use = busy.get(&disk.name).cloned();
+                disk.in_use = match &busy {
+                    Ok(mounts) => mounts.get(&disk.name).cloned(),
+                    Err(_) => Some(InUse::Unknown),
+                };
             }
             disks
         }
@@ -145,17 +140,16 @@ fn main() {
             Readiness {
                 image_ok: self.image.is_ok(),
                 has_target: self.target.is_some(),
-                confirmed: self.confirmed,
+                confirmed: self
+                    .target
+                    .as_ref()
+                    .is_some_and(|disk| disk.matches_confirmation(&self.confirmation)),
             }
-        }
-
-        fn target_disk(&self) -> Option<&DiskChoice> {
-            let target = self.target.as_ref()?;
-            self.disks.iter().find(|disk| &disk.path == target)
         }
 
         fn goto(&mut self, step: Step, cx: &mut gpui::Context<Self>) {
             self.step = step;
+            self.confirmation.clear();
             self.status.clear();
             cx.notify();
         }
@@ -168,13 +162,21 @@ fn main() {
             if self.step.is_busy() {
                 return;
             }
-            if let Some(previous) = self.step.back() {
-                self.confirmed = false;
+            if self.step == Step::Finish {
+                self.target = None;
+                self.disks = self.list_disks();
+                self.goto(Step::Disk, cx);
+            } else if let Some(previous) = self.step.back() {
                 self.goto(previous, cx);
             }
         }
 
-        fn primary(&mut self, _: &ClickEvent, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        fn primary(
+            &mut self,
+            _: &ClickEvent,
+            window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) {
             if self.step != Step::Finish && !can_continue(self.step, self.readiness()) {
                 return;
             }
@@ -182,6 +184,9 @@ fn main() {
                 Step::Welcome | Step::Disk => {
                     if let Some(next) = self.step.next() {
                         self.goto(next, cx);
+                        if next == Step::Review {
+                            self.input_focus.focus(window, cx);
+                        }
                     }
                 }
                 Step::Review => self.start_install(cx),
@@ -198,11 +203,9 @@ fn main() {
         ) {
             self.disks = self.list_disks();
             self.disk_page = self.disk_page.min(page_count(self.disks.len()) - 1);
-            if let Some(target) = &self.target {
-                if !self.disks.iter().any(|disk| &disk.path == target) {
-                    self.target = None;
-                }
-            }
+            self.target = None;
+            self.confirmation.clear();
+            self.status.clear();
             cx.notify();
         }
 
@@ -235,18 +238,29 @@ fn main() {
             if disk.in_use.is_some() {
                 return;
             }
-            self.target = Some(disk.path.clone());
+            self.target = Some(disk.identity.clone());
+            self.confirmation.clear();
             self.status.clear();
             cx.notify();
         }
 
-        fn toggle_confirm(
+        fn input_key_down(
             &mut self,
-            _: &ClickEvent,
+            event: &gpui::KeyDownEvent,
             _: &mut gpui::Window,
             cx: &mut gpui::Context<Self>,
         ) {
-            self.confirmed = !self.confirmed;
+            let key = &event.keystroke;
+            if self.step != Step::Review || key.modifiers.control || key.modifiers.platform {
+                return;
+            }
+            if key.key == "backspace" {
+                self.confirmation.pop();
+            } else if let Some(text) = &key.key_char {
+                if !text.chars().any(char::is_control) {
+                    self.confirmation.push_str(text);
+                }
+            }
             cx.notify();
         }
 
@@ -257,16 +271,18 @@ fn main() {
                 return;
             };
             // The mounts may have changed since the disk was chosen; check again before erasing.
-            if let Some(reason) =
-                disk_name(&target).and_then(|name| disks_in_use(&self.source).remove(&name))
-            {
+            let blocked = match (disk_name(&target.path), disks_in_use(&self.source)) {
+                (Some(name), Ok(mut mounts)) => mounts.remove(&name),
+                _ => Some(InUse::Unknown),
+            };
+            if let Some(reason) = blocked {
                 self.disks = self.list_disks();
                 self.target = None;
-                self.confirmed = false;
+                self.confirmation.clear();
                 self.status = format!(
-                    "{} is {}. Choose another disk.",
-                    target.display(),
-                    reason.label().to_lowercase()
+                    "{}: {}. Refresh and choose a disk again.",
+                    target.path.display(),
+                    reason.label()
                 );
                 self.step = Step::Disk;
                 cx.notify();
@@ -281,34 +297,30 @@ fn main() {
             self.step = Step::Install;
             let run = Arc::clone(&self.run);
             let source = self.source.clone();
+            let confirmation = std::mem::take(&mut self.confirmation);
             std::thread::spawn(move || {
                 let report = |progress: InstallProgress| {
                     if let Ok(mut run) = run.lock() {
                         run.progress = Some(progress);
                     }
                 };
-                let outcome = install_image_verified(&source, &target, false, report)
-                    .map_err(|err| err.to_string());
-                // The image is installed and verified at this point; a backup partition table
-                // that cannot be moved is worth mentioning, not worth failing for.
-                let gpt_note = outcome.as_ref().ok().and_then(|bytes| {
-                    match relocate_backup_gpt(&target, *bytes) {
-                        Ok(GptOutcome::Moved { .. }) => Some(
-                            "The backup partition table was moved to the end of the disk."
-                                .to_string(),
-                        ),
-                        Ok(GptOutcome::Skipped(reason)) => Some(format!(
-                            "The backup partition table was left where it is ({reason})."
-                        )),
-                        Ok(GptOutcome::AlreadyAtEnd | GptOutcome::NotGpt) => None,
-                        Err(err) => Some(format!(
-                            "The backup partition table could not be updated: {err}."
-                        )),
-                    }
+                let outcome =
+                    install_image_to_disk_verified(&source, &target, &confirmation, report)
+                        .map_err(|err| err.to_string());
+                // A safely skipped backup partition table is worth mentioning. Write and sync
+                // errors, including failures during relocation, must not report success.
+                let gpt_note = outcome.as_ref().ok().and_then(|(_, gpt)| match gpt {
+                    GptOutcome::Moved { .. } => Some(
+                        "The backup partition table was moved to the end of the disk.".to_string(),
+                    ),
+                    GptOutcome::Skipped(reason) => Some(format!(
+                        "The backup partition table was left where it is ({reason})."
+                    )),
+                    GptOutcome::AlreadyAtEnd | GptOutcome::NotGpt => None,
                 });
                 if let Ok(mut run) = run.lock() {
                     run.gpt_note = gpt_note;
-                    run.outcome = Some(outcome);
+                    run.outcome = Some(outcome.map(|(bytes, _)| bytes));
                 }
             });
             cx.spawn(async move |this, cx| loop {
@@ -424,9 +436,13 @@ fn main() {
                 .take(shown.len())
                 .map(|(index, disk)| DiskCard {
                     index,
-                    title: disk.title.clone(),
-                    detail: format!("{} · {}", disk.name, disk.size),
-                    selected: self.target.as_ref() == Some(&disk.path),
+                    title: disk.identity.model.clone(),
+                    detail: format!(
+                        "{} · {}",
+                        disk.identity.path.display(),
+                        disk_detail(&disk.identity)
+                    ),
+                    selected: self.target.as_ref() == Some(&disk.identity),
                     blocked: disk.in_use.is_some(),
                     reason: disk.in_use.as_ref().map(InUse::label).unwrap_or_default(),
                 })
@@ -437,25 +453,35 @@ fn main() {
             let page_label = format!("{}–{} of {}", shown.start + 1, shown.end, self.disks.len());
             let has_cards = !cards.is_empty();
 
-            let image_label = match &self.image {
-                Ok(bytes) => format!("{source_name} ({})", human_size(*bytes)),
-                Err(_) => source_name.clone(),
-            };
+            let image_label = self.source.display().to_string();
             let (target_label, target_path) = self
-                .target_disk()
+                .target
+                .as_ref()
                 .map(|disk| {
                     (
-                        format!("{} ({})", disk.title, disk.size),
+                        format!("{} · {}", disk.model, disk_detail(disk)),
                         disk.path.display().to_string(),
                     )
                 })
-                .or_else(|| {
-                    self.target
-                        .as_ref()
-                        .map(|path| (path.display().to_string(), path.display().to_string()))
-                })
                 .unwrap_or_else(|| ("No disk selected".to_string(), String::new()));
-            let confirmed = self.confirmed;
+            let required_name = self
+                .target
+                .as_ref()
+                .and_then(|disk| disk.path.file_name())
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let confirmation_text = if self.confirmation.is_empty() {
+                "Type the device name".to_string()
+            } else {
+                self.confirmation.clone()
+            };
+            let confirmation_input = gpui::div()
+                .track_focus(&self.input_focus)
+                .on_key_down(cx.listener(Self::input_key_down))
+                .border_1()
+                .p_2()
+                .child(confirmation_text);
 
             let written = self.progress.map(|p| p.written).unwrap_or(0);
             let percent = self.progress.and_then(|p| p.percent());
@@ -649,7 +675,7 @@ fn main() {
                                             div text-sm text-[#8a8a8a]
                                                 "Attach a disk and choose Refresh."
                             else if {step == Step::Review}
-                                div flex flex-col gap-6
+                                div flex flex-col gap-3
                                     div flex flex-col gap-2
                                         div text-3xl font-semibold
                                             "Ready to install"
@@ -678,15 +704,8 @@ fn main() {
                                         div bg-[#ffb86c] text-[#0b0b0b] rounded-full w-6 h-6 flex items-center justify-center text-sm font-bold
                                             "!"
                                         div text-sm text-[#ffb86c]
-                                            "Everything on this disk will be permanently erased. This cannot be undone."
-                                    button flex flex-row items-center gap-3 px-1 @click=toggle_confirm
-                                        if {confirmed}
-                                            div bg-[#bd93f9] text-[#0b0b0b] rounded-md w-5 h-5 flex items-center justify-center text-xs font-bold
-                                                "✓"
-                                        else
-                                            div bg-[#0c0c0c] border border-[#3a3a3a] rounded-md w-5 h-5
-                                        div text-sm
-                                            "I understand that everything on this disk will be erased."
+                                            "Everything on this disk will be permanently erased. Type {required_name} to confirm."
+                                    {confirmation_input}
                             else if {step == Step::Install}
                                 div flex flex-col gap-6
                                     div flex flex-col gap-2
@@ -763,26 +782,17 @@ fn main() {
                 handles.push(s.spawn(move || {
                     let name = entry.file_name().to_string_lossy().to_string();
                     let path = PathBuf::from("/dev").join(&name);
-                    let size = fs::read_to_string(entry.path().join("size")).ok();
-                    let model = fs::read_to_string(entry.path().join("device/model"))
-                        .ok()
-                        .map(|value| value.trim().to_string())
-                        .filter(|value| !value.is_empty());
-                    let size = size
-                        .and_then(|value| value.trim().parse::<u64>().ok())
-                        .map(format_disk_size);
-                    DiskChoice {
-                        title: model.unwrap_or_else(|| "Disk".to_string()),
-                        size: size.unwrap_or_else(|| "unknown size".to_string()),
-                        path,
+                    let identity = inspect_install_disk(&path).ok()?;
+                    Some(DiskChoice {
+                        identity,
                         name,
                         in_use: None,
-                    }
+                    })
                 }));
             }
             handles
                 .into_iter()
-                .filter_map(|h| h.join().ok())
+                .filter_map(|h| h.join().ok().flatten())
                 .collect::<Vec<_>>()
         });
 
@@ -790,7 +800,7 @@ fn main() {
         disks
     }
 
-    let (source, target) = parse_install_args(std::env::args_os().skip(1));
+    let (source, _) = parse_install_args(std::env::args_os().skip(1));
     application().run(|cx: &mut App| {
         let options = gpui_window_options(
             "alpenglow.installer",
@@ -799,11 +809,10 @@ fn main() {
                 point(gpui::px(140.), gpui::px(64.)),
                 size(gpui::px(980.), gpui::px(660.)),
             ))),
-            Some(size(gpui::px(840.), gpui::px(560.))),
+            Some(size(gpui::px(940.), gpui::px(620.))),
         );
-        if let Err(e) = cx.open_window(options, |_, cx| {
-            cx.new(|_| InstallerView::new(source, target))
-        }) {
+        if let Err(e) = cx.open_window(options, |_, cx| cx.new(|cx| InstallerView::new(source, cx)))
+        {
             eprintln!("Failed to open window: {:?}", e);
             cx.quit();
         }

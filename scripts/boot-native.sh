@@ -14,7 +14,8 @@ ROOTFS_DIR="${OUT_DIR}/rootfs"
 KERNEL_IMAGE="${OUT_DIR}/vmlinuz"
 TOYBOX_VERSION="0.8.11"
 DINIT_VERSION="0.19.2"
-KERNEL_VERSION="${KERNEL_VERSION:-7.1.3}"
+DINIT_SHA256="ce05089ce3590ee54bce5352fa10b3748dd3e2fb5fb164c024b863a5a7d12590"
+KERNEL_VERSION="${KERNEL_VERSION:-7.4}"
 KERNEL_7="${KERNEL_7:-1}"
 KERNEL_CONFIG="${KERNEL_CONFIG:-alpenglow-qemu-minimal}"
 ARCH="${KERNEL_ARCH:-x86_64}"
@@ -90,7 +91,7 @@ mkdir -p "${OUT_DIR}" "${ROOTFS_DIR}"
 
 echo "=== Alpenglow native boot ==="
 echo "  init:    dinit v${DINIT_VERSION}"
-echo "  shell:   toybox v${TOYBOX_VERSION}"
+echo "  shell:   busybox ash (static)"
 echo "  kernel:  $(if [ "${KERNEL_BUILD:-0}" = "1" ]; then echo "custom (${KERNEL_CONFIG})"; else echo "pre-built"; fi)"
 echo "  arch:    ${ARCH}"
 echo "  efi:     ${EFI}"
@@ -109,11 +110,30 @@ build_toybox() {
     sed -i "s/# CONFIG_STATIC is not set/CONFIG_STATIC=y/" .config
     sed -i "s/# CONFIG_SH is not set/CONFIG_SH=y/" .config
     sed -i "s/# CONFIG_GETTY is not set/CONFIG_GETTY=y/" .config
+    # Account updates use BusyBox; Toybox account applets fail the safety gate.
     sed -i "s/CONFIG_VI=y/# CONFIG_VI is not set/" .config 2>/dev/null || true
     make -j$(nproc) LDFLAGS="-static" >/dev/null 2>&1
     cp toybox /out/toybox
   ' 2>&1
   echo "  toybox: ${OUT_DIR}/toybox"
+}
+
+build_state_tools() {
+  require_cmd docker
+  echo "→ Installing native shell and block identification tools..."
+  docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -ec '
+    apk add --no-cache busybox-static blkid >/dev/null
+    mkdir -p /out/state-tools/lib
+    cp /bin/busybox.static /out/state-tools/busybox
+    cp /sbin/blkid /out/state-tools/blkid
+    cp -L /lib/ld-musl-x86_64.so.1 /out/state-tools/lib/
+    for lib in libblkid.so.1 libeconf.so.0; do
+      path=$(find /lib /usr/lib -name "$lib" -print -quit)
+      test -n "$path"
+      cp -L "$path" /out/state-tools/lib/
+    done
+    /sbin/blkid -k | grep -qx bcachefs
+  '
 }
 
 build_dinit() {
@@ -122,6 +142,7 @@ build_dinit() {
   docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
     apk add --no-cache g++ make curl tar xz musl-dev bash >/dev/null
     curl -fsSL https://github.com/davmac314/dinit/releases/download/v'"${DINIT_VERSION}"'/dinit-'"${DINIT_VERSION}"'.tar.xz -o /tmp/dinit.tar.xz
+    echo "'"${DINIT_SHA256}"'  /tmp/dinit.tar.xz" | sha256sum -c - || exit 1
     tar -xf /tmp/dinit.tar.xz -C /tmp
     cd /tmp/dinit-'"${DINIT_VERSION}"'
     ./configure --static >/dev/null 2>&1
@@ -133,31 +154,40 @@ build_dinit() {
 }
 
 [ -f "${OUT_DIR}/toybox" ] || build_toybox
+[ -f "${OUT_DIR}/state-tools/busybox" ] && [ -f "${OUT_DIR}/state-tools/blkid" ] && [ -f "${OUT_DIR}/state-tools/lib/ld-musl-x86_64.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libblkid.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libeconf.so.0" ] || build_state_tools
 [ -f "${OUT_DIR}/dinit" ] || build_dinit
+. "${ROOT_DIR}/scripts/lib/toybox-safety.sh"
+check_toybox_safety "${OUT_DIR}/toybox"
 
 # Zig init (replaces /bin/toybox sh /init)
-ZIG="${ZIG:-zig}"
-if ! command -v "${ZIG}" >/dev/null 2>&1; then
-  if command -v /usr/local/bin/zig >/dev/null 2>&1; then
-    ZIG=/usr/local/bin/zig
-  elif command -v /opt/homebrew/Cellar/zig/0.16.0_1/bin/zig >/dev/null 2>&1; then
-    ZIG=/opt/homebrew/Cellar/zig/0.16.0_1/bin/zig
+if [ -z "${ZIG:-}" ]; then
+  ZIG=zig
+  if ! command -v "${ZIG}" >/dev/null 2>&1; then
+    if command -v /usr/local/bin/zig >/dev/null 2>&1; then
+      ZIG=/usr/local/bin/zig
+    elif command -v /opt/homebrew/Cellar/zig/0.16.0_1/bin/zig >/dev/null 2>&1; then
+      ZIG=/opt/homebrew/Cellar/zig/0.16.0_1/bin/zig
+    fi
   fi
 fi
-if [ "${ZIG_INIT:-0}" = "1" ] && command -v "${ZIG}" >/dev/null 2>&1; then
+if [ "${ZIG_INIT:-0}" = "1" ]; then
+  command -v "${ZIG}" >/dev/null 2>&1 || { echo "ERROR: Zig init requested but compiler not found: ${ZIG}" >&2; exit 1; }
   echo "→ Building Zig init..."
-  "${ZIG}" build-exe "${ROOT_DIR}/system/init/init.zig" \
+  rm -f "${OUT_DIR}/alpenglow-init"
+  if ! "${ZIG}" build-exe "${ROOT_DIR}/system/init/init.zig" \
     -target x86_64-linux-musl -O ReleaseSmall -fstrip \
-    -femit-bin="${OUT_DIR}/alpenglow-init" 2>&1 | tail -5
-  if [ -f "${OUT_DIR}/alpenglow-init" ]; then
-    file "${OUT_DIR}/alpenglow-init" | grep -q x86-64 || { echo "ERROR: init not x86_64"; exit 1; }
-    echo "  init: ${OUT_DIR}/alpenglow-init"
+    -femit-bin="${OUT_DIR}/alpenglow-init"; then
+    echo "ERROR: failed to build requested Zig init" >&2
+    exit 1
   fi
+  [ -f "${OUT_DIR}/alpenglow-init" ] || { echo "ERROR: Zig compiler produced no init" >&2; exit 1; }
+  file "${OUT_DIR}/alpenglow-init" | grep -q x86-64 || { echo "ERROR: init not x86_64" >&2; exit 1; }
+  echo "  init: ${OUT_DIR}/alpenglow-init"
 fi
 if [ "${FAST}" != "1" ] && command -v "${ZIG}" >/dev/null 2>&1; then
   if [ ! -f "${OUT_DIR}/alpenglow-ctl/bin/alpenglow-ctl" ]; then
     echo "→ Building alpenglow-ctl..."
-    (cd "${ROOT_DIR}/system/alpenglow-ctl" && "${ZIG}" build -Drelease=true -Dtarget=x86_64-linux-musl --prefix "${OUT_DIR}/alpenglow-ctl") 2>&1 | tail -5
+    (cd "${ROOT_DIR}/system/alpenglow-ctl" && "${ZIG}" build -Drelease=true -Dtarget=x86_64-linux-musl --prefix "${OUT_DIR}/alpenglow-ctl")
   fi
 fi
 
@@ -165,9 +195,9 @@ fi
 if [ "${FAST}" = "1" ] && [ "${ARCH}" = "x86_64" ]; then
   # FAST path: build a tiny kernel with embedded initramfs after initramfs is ready.
   : # placeholder; build happens after initramfs
-elif [ ! -f "${KERNEL_IMAGE}" ]; then
+elif [ "${KERNEL_BUILD:-0}" = "1" ] || [ ! -f "${KERNEL_IMAGE}" ]; then
   if [ "${GRAPHICAL}" = "1" ] && [ "${KERNEL_BUILD:-0}" = "1" ] && [ "${ARCH}" = "x86_64" ]; then
-    sh "${BACKEND_DIR}/scripts/build-kernel-qemu-graphical.sh" "${OUT_DIR}" "${ROOT_DIR}"
+    KERNEL_BUILD=1 sh "${BACKEND_DIR}/scripts/build-kernel-qemu-graphical.sh" "${OUT_DIR}" "${ROOT_DIR}"
   elif [ "${KERNEL_7}" = "1" ] && [ "${ARCH}" = "x86_64" ]; then
     echo "→ Building Linux ${KERNEL_VERSION} + CONFIG_RUST=y kernel..."
     KERNEL_SRC="${OUT_DIR}/linux-${KERNEL_VERSION}"
@@ -177,6 +207,7 @@ elif [ ! -f "${KERNEL_IMAGE}" ]; then
       tar -xf "${OUT_DIR}/linux-${KERNEL_VERSION}.tar.xz" -C "${OUT_DIR}"
     }
     cd "${KERNEL_SRC}"
+    sh "${BACKEND_DIR}/kernel/patches/apply.sh" "${KERNEL_SRC}"
     if [ -f "${BACKEND_DIR}/kernel/${KERNEL_CONFIG}.config" ]; then
       cp "${BACKEND_DIR}/kernel/${KERNEL_CONFIG}.config" .config
       make ARCH=x86_64 olddefconfig 2>/dev/null
@@ -234,6 +265,7 @@ elif [ ! -f "${KERNEL_IMAGE}" ]; then
       tar -xf "${OUT_DIR}/linux-${KERNEL_VERSION}.tar.xz" -C "${OUT_DIR}"
       mv "${OUT_DIR}/linux-${KERNEL_VERSION}" "${KERNEL_SRC}"
     }
+    sh "${BACKEND_DIR}/kernel/patches/apply.sh" "${KERNEL_SRC}"
     # Base stripped config (auto-adapted to whatever kernel version)
     cp "${ROOT_DIR}/system/backends/appliance/kernel/alpenglow-qemu-minimal.config" "${KERNEL_SRC}/.config"
     cat "${ROOT_DIR}/system/backends/appliance/kernel/lz4.config" >> "${KERNEL_SRC}/.config" 2>/dev/null || true
@@ -277,6 +309,7 @@ if [ "${BUILD_SERVICES}" = "1" ]; then
   echo "→ Building userspace services..."
   # iwd — modern WiFi daemon (static musl)
   docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
+    set -e
     apk add --no-cache gcc musl-dev make curl tar xz linux-headers pkgconf >/dev/null 2>&1
     IWD_VERSION="2.18"
     cd /tmp
@@ -289,33 +322,41 @@ if [ "${BUILD_SERVICES}" = "1" ]; then
       CC="gcc" CFLAGS="-static -Os -s" >/dev/null 2>&1
     make -j$(nproc) >/dev/null 2>&1
     make install DESTDIR=/out/iwd >/dev/null 2>&1
-  ' 2>&1 | tail -1
+  ' 2>&1
   if [ -f "${OUT_DIR}/iwd/usr/libexec/iwd" ]; then
     echo "  iwd: ${OUT_DIR}/iwd/usr/libexec/iwd"
   fi
 
   # greetd — login greeter (Rust, static musl)
   docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" -v "${ROOT_DIR}/..:/host" alpine:3.21 sh -c '
+    set -e
     apk add --no-cache curl tar xz gcc musl-dev rust cargo >/dev/null 2>&1
     GRETD_VERSION="0.10.3"
     cd /tmp
     curl -fsSL "https://gitlab.com/mobian1/greetd/-/archive/v${GRETD_VERSION}/greetd-v${GRETD_VERSION}.tar.gz" -o greetd.tar.gz 2>/dev/null
-    tar -xf greetd.tar.gz 2>/dev/null || exit 0
-    [ -d "greetd-v${GRETD_VERSION}" ] || exit 0
+    tar -xf greetd.tar.gz
     cd "greetd-v${GRETD_VERSION}"
     RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes" \
-    cargo build --release --target x86_64-unknown-linux-musl 2>/dev/null || true
-    if [ -f "target/x86_64-unknown-linux-musl/release/greetd" ]; then
-      mkdir -p /out/greetd/usr/bin
-      cp target/x86_64-unknown-linux-musl/release/greetd /out/greetd/usr/bin/
-    fi
-  ' 2>&1 | tail -1
+    cargo build --release --target x86_64-unknown-linux-musl
+    mkdir -p /out/greetd/usr/bin
+    cp target/x86_64-unknown-linux-musl/release/greetd /out/greetd/usr/bin/
+  ' 2>&1
   if [ -f "${OUT_DIR}/greetd/usr/bin/greetd" ]; then
     echo "  greetd: ${OUT_DIR}/greetd/usr/bin/greetd"
   fi
+fi
 
+# Network services the edition's world file asks for (editions.toml
+# world_file) are built whatever the build profile; release images are then
+# checked for them by scripts/check-release-rootfs.sh.
+WORLD_PATH=""
+[ -n "${WORLD_FILE:-}" ] && WORLD_PATH="${BACKEND_DIR}/${WORLD_FILE}"
+world_has() { [ "${FAST}" != "1" ] && [ -n "${WORLD_PATH}" ] && grep -qx "$1" "${WORLD_PATH}"; }
+
+if [ "${BUILD_SERVICES}" = "1" ] || world_has dropbear; then
   # dropbear — SSH server (static musl)
   docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
+    set -e
     apk add --no-cache gcc musl-dev make curl tar xz linux-headers >/dev/null 2>&1
     DROPBEAR_VERSION="2024.85"
     cd /tmp
@@ -335,43 +376,76 @@ if [ "${BUILD_SERVICES}" = "1" ]; then
       CC="gcc" CFLAGS="-static -Os -s" >/dev/null 2>&1
     make -j$(nproc) PROGRAMS="dropbear dropbearkey dropbearconvert" >/dev/null 2>&1
     make install DESTDIR=/out/dropbear >/dev/null 2>&1
-  ' 2>&1 | tail -1
-  if [ -f "${OUT_DIR}/dropbear/usr/bin/dropbear" ]; then
-    echo "  dropbear: ${OUT_DIR}/dropbear/usr/bin/dropbear"
+  ' 2>&1
+  if [ -f "${OUT_DIR}/dropbear/usr/sbin/dropbear" ]; then
+    echo "  dropbear: ${OUT_DIR}/dropbear/usr/sbin/dropbear"
   fi
+fi
 
+if [ "${BUILD_SERVICES}" = "1" ] || world_has chrony; then
   # chrony — NTP daemon (static musl)
   docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
-    apk add --no-cache gcc musl-dev make curl tar xz >/dev/null 2>&1
+    set -e
+    apk add --no-cache gcc musl-dev make curl tar xz libcap-dev libcap-static >/dev/null 2>&1
     CHRONY_VERSION="4.5"
     cd /tmp
-    curl -fsSL "https://chrony-project.org/releases/chrony-${CHRONY_VERSION}.tar.gz" -o chrony.tar.gz 2>/dev/null || exit 0
+    curl -fsSL "https://chrony-project.org/releases/chrony-${CHRONY_VERSION}.tar.gz" -o chrony.tar.gz
     echo "19fe1d9f4664d445a69a96c71e8fdb60bcd8df24c73d1386e02287f7366ad422  chrony.tar.gz" | sha256sum -c - || exit 1
     tar -xf chrony.tar.gz
     cd "chrony-${CHRONY_VERSION}"
-    ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
-      --disable-ntp-signd --disable-sechash \
-      CC="gcc" CFLAGS="-static -Os -s" >/dev/null 2>&1
+    CC=gcc CFLAGS="-Os" LDFLAGS="-static -s" \
+      ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
+      --disable-ntp-signd --disable-sechash >/dev/null 2>&1
     make -j$(nproc) >/dev/null 2>&1
+    ./chronyd -v | grep -q "+PRIVDROP" || { echo "chronyd lacks required privilege dropping" >&2; exit 1; }
     make install DESTDIR=/out/chrony >/dev/null 2>&1
-  ' 2>&1 | tail -1
+  ' 2>&1
   if [ -f "${OUT_DIR}/chrony/usr/sbin/chronyd" ]; then
     echo "  chronyd: ${OUT_DIR}/chrony/usr/sbin/chronyd"
   fi
+fi
 
+if [ "${BUILD_SERVICES}" = "1" ] || world_has dnsmasq; then
   # dnsmasq — local DNS caching resolver (static musl)
   docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
+    set -e
     apk add --no-cache gcc musl-dev make curl tar xz linux-headers >/dev/null 2>&1
     DNSMASQ_VERSION="2.90"
     cd /tmp
-    curl -fsSL "https://thekelleys.org.uk/dnsmasq/dnsmasq-${DNSMASQ_VERSION}.tar.xz" -o dnsmasq.tar.xz 2>/dev/null || exit 0
+    curl -fsSL "https://thekelleys.org.uk/dnsmasq/dnsmasq-${DNSMASQ_VERSION}.tar.xz" -o dnsmasq.tar.xz
     tar -xf dnsmasq.tar.xz
     cd "dnsmasq-${DNSMASQ_VERSION}"
     make -j$(nproc) CC="gcc" CFLAGS="-static -Os -s" PREFIX=/usr >/dev/null 2>&1
     make install DESTDIR=/out/dnsmasq PREFIX=/usr >/dev/null 2>&1
-  ' 2>&1 | tail -1
+  ' 2>&1
   if [ -f "${OUT_DIR}/dnsmasq/usr/sbin/dnsmasq" ]; then
     echo "  dnsmasq: ${OUT_DIR}/dnsmasq/usr/sbin/dnsmasq"
+  fi
+fi
+
+if world_has sdhcp; then
+  # sdhcp — DHCP client for images without udhcpc (static musl). Full log kept;
+  # dev boots go on without it, release images fail check-release-rootfs.sh.
+  rm -f "${OUT_DIR}/sdhcp/usr/sbin/sdhcp"
+  if ! docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" \
+    -v "${ROOT_DIR}/scripts/lib/sdhcp-option51.patch:/sdhcp-option51.patch:ro" alpine:3.21 sh -c '
+    set -e
+    apk add --no-cache gcc musl-dev make curl tar patch >/dev/null 2>&1
+    cd /tmp
+    curl -fsSL https://dl.2f30.org/releases/sdhcp-0.1.tar.gz -o sdhcp.tar.gz || exit 1
+    echo "08e43f3d540f62ba9b4a72774fee39074d81f272955c84dd283d8fbaef44deed  sdhcp.tar.gz" | sha256sum -c - || exit 1
+    tar -xzf sdhcp.tar.gz
+    cd sdhcp-0.1
+    patch -p1 < /sdhcp-option51.patch || exit 1
+    make CC=gcc CFLAGS="-Os -D_BSD_SOURCE" LDFLAGS="-static -s" >/dev/null
+    mkdir -p /out/sdhcp/usr/sbin
+    cp sdhcp /out/sdhcp/usr/sbin/sdhcp
+  ' > "${OUT_DIR}/sdhcp-build.log" 2>&1; then
+    tail -20 "${OUT_DIR}/sdhcp-build.log" >&2
+    echo "sdhcp build failed (log: ${OUT_DIR}/sdhcp-build.log)" >&2
+  fi
+  if [ -f "${OUT_DIR}/sdhcp/usr/sbin/sdhcp" ]; then
+    echo "  sdhcp: ${OUT_DIR}/sdhcp/usr/sbin/sdhcp"
   fi
 fi
 
@@ -381,9 +455,7 @@ if [ "${GRAPHICAL}" = "1" ]; then
 
   # alpenglowed with glibc dynamic linking
   ALPENGLOWED_GLIBC_BIN="${OUT_DIR}/alpenglowed-glibc/usr/bin/alpenglowed"
-  if [ ! -f "${ALPENGLOWED_GLIBC_BIN}" ]; then
-    sh "${BACKEND_DIR}/scripts/build-alpenglowed-glibc.sh" "${OUT_DIR}" "${ROOT_DIR}/../alpenglowed" "${ALPENGLOW_SKU:-desktop}"
-  fi
+  sh "${BACKEND_DIR}/scripts/build-alpenglowed-glibc.sh" "${OUT_DIR}" "${ROOT_DIR}/../alpenglowed" "${ALPENGLOW_SKU:-desktop}"
   echo "  alpenglowed: ${ALPENGLOWED_GLIBC_BIN}"
 
   # glibc Mesa/Vulkan/EGL libs from Debian
@@ -406,9 +478,16 @@ for applet in sh ls cat cp mv rm mkdir rmdir ln mount umount ps kill sleep echo 
   basename dirname chmod chown touch clear printf yes false true head tail sort wc cut \
   tr od strings uniq diff sed grep find xargs dd df du stat id whoami hostname \
   dmesg modprobe insmod switch_root getty login more less tar gzip gunzip zcat bzcat \
-  date cal reboot halt poweroff passwd syslogd crond logger; do
+  date cal reboot halt poweroff syslogd crond logger; do
   ln -sf /bin/toybox "${ROOTFS_DIR}/bin/${applet}" 2>/dev/null || true
 done
+cp "${OUT_DIR}/state-tools/busybox" "${ROOTFS_DIR}/bin/busybox"
+ln -sf /bin/busybox "${ROOTFS_DIR}/bin/sh"
+"${ROOTFS_DIR}/bin/busybox" --list | grep -qx passwd || { echo "BusyBox passwd is required for console provisioning" >&2; exit 1; }
+ln -sf /bin/busybox "${ROOTFS_DIR}/bin/passwd"
+cp "${OUT_DIR}/state-tools/blkid" "${ROOTFS_DIR}/sbin/blkid"
+mkdir -p "${ROOTFS_DIR}/lib"
+cp "${OUT_DIR}/state-tools/lib/"* "${ROOTFS_DIR}/lib/"
 toybox_has() { "${OUT_DIR}/toybox" "$1" --help >/dev/null 2>&1; }
 ln -sf /bin/toybox "${ROOTFS_DIR}/sbin/init"
 ln -sf /bin/toybox "${ROOTFS_DIR}/sbin/getty"
@@ -434,11 +513,8 @@ if [ "${FAST}" != "1" ] && [ -f "${OUT_DIR}/dinit-install/sbin/dinitctl" ]; then
   cp "${OUT_DIR}/dinit-install/sbin/dinitctl" "${ROOTFS_DIR}/sbin/"
 fi
 
-# Install userspace services (if built via BUILD_SERVICES=1)
-if [ -d "${OUT_DIR}/dropbear" ]; then
-  cp -R "${OUT_DIR}/dropbear/" "${ROOTFS_DIR}/"
-  mkdir -p "${ROOTFS_DIR}/etc/dropbear"
-fi
+# Desktop-path services (if built via BUILD_SERVICES=1). Network services
+# (dropbear, chrony, dnsmasq, sdhcp) are installed by assemble_rootfs_config.
 if [ "${BUILD_PROFILE}" != "minimal" ]; then
   if [ -d "${OUT_DIR}/iwd" ]; then
     cp -R "${OUT_DIR}/iwd/" "${ROOTFS_DIR}/"
@@ -449,13 +525,6 @@ if [ "${BUILD_PROFILE}" != "minimal" ]; then
     cp -R "${OUT_DIR}/greetd/" "${ROOTFS_DIR}/"
     mkdir -p "${ROOTFS_DIR}/etc/greetd"
     cp "${BACKEND_DIR}/rootfs-overlay/etc/greetd/config.toml" "${ROOTFS_DIR}/etc/greetd/" 2>/dev/null || true
-  fi
-  if [ -d "${OUT_DIR}/chrony" ]; then
-    cp -R "${OUT_DIR}/chrony/" "${ROOTFS_DIR}/"
-    mkdir -p "${ROOTFS_DIR}/etc/chrony"
-  fi
-  if [ -d "${OUT_DIR}/dnsmasq" ]; then
-    cp -R "${OUT_DIR}/dnsmasq/" "${ROOTFS_DIR}/"
   fi
 fi
 
@@ -586,8 +655,21 @@ fi
 
 mkdir -p "${ROOTFS_DIR}/usr/local/bin"
 mkdir -p "${ROOTFS_DIR}/etc/alpenglow"
+# Per-edition kernel policy (editions.toml kernel_policy); "none" ships nothing.
+# Builds without an edition keep the historical behaviour: internet policy,
+# none for a bare FAST=1 compose.
+if [ -z "${KERNEL_POLICY:-}" ]; then
+  if [ "${FAST}" = "1" ]; then KERNEL_POLICY=none; else KERNEL_POLICY=internet; fi
+fi
+case "${KERNEL_POLICY}" in
+  none) ;;
+  *) cp "${BACKEND_DIR}/kernel-policy-${KERNEL_POLICY}.json" "${ROOTFS_DIR}/etc/alpenglow/kernel-policy.json" ;;
+esac
+# Oil snapshots /state before each transaction only when this marker exists.
+if [ "${STATE_SNAPSHOTS:-0}" = "1" ]; then
+  : > "${ROOTFS_DIR}/etc/alpenglow/state-snapshots"
+fi
 if [ "${FAST}" != "1" ]; then
-  cp "${BACKEND_DIR}/kernel-policy.json" "${ROOTFS_DIR}/etc/alpenglow/kernel-policy.json"
   for pair in \
     "alpenglow-ctl/alpenglow-kernelctl:alpenglow-kernelctl" \
     "alpenglow-ctl/alpenglow-netd-zig:alpenglow-netd" \
@@ -603,9 +685,32 @@ if [ "${FAST}" != "1" ]; then
   done
 fi
 
+# Oil (native package manager): every edition but fast. Built here and
+# installed into the rootfs by assemble_rootfs_config.
+OIL_BIN="${ROOT_DIR}/build/native/oil"
+OIL_SRC="${ROOT_DIR}/system/oil"
+if [ "${FAST}" != "1" ]; then
+  echo "→ Building Oil (native package manager)..."
+  # Oil is a workspace member, so the whole tree is mounted (read-only).
+  docker run --rm --platform linux/amd64 -v "${ROOT_DIR}:/src:ro" -v "${OUT_DIR}:/out" alpine:3.23 sh -c '
+    set -e
+    apk add --no-cache rust cargo make gcc musl-dev >/dev/null
+    cargo build --locked --release -p oil --no-default-features --features wax --manifest-path /src/Cargo.toml --target-dir /out/oil-target
+    cp /out/oil-target/release/oil /out/oil
+    cp -L /usr/lib/libgcc_s.so.1 /out/libgcc_s.so.1
+  '
+  [ -f "${OIL_BIN}" ] && echo "  oil: ${OIL_BIN}"
+fi
+
 # shellcheck source=scripts/lib/assemble-rootfs.sh
 . "${ROOT_DIR}/scripts/lib/assemble-rootfs.sh"
 assemble_rootfs_config
+
+if [ "${FAST}" != "1" ]; then
+  cp "${OUT_DIR}/libgcc_s.so.1" "${ROOTFS_DIR}/lib/libgcc_s.so.1"
+  docker run --rm --platform linux/amd64 -v "${ROOTFS_DIR}:/rootfs" alpine:3.23 \
+    chroot /rootfs /usr/local/bin/oil --version
+fi
 
 if [ "${GRAPHICAL}" = "1" ]; then
   cat > "${ROOTFS_DIR}/etc/dinit.d/alpenglowed" << 'ALPENGLOW'
@@ -615,41 +720,51 @@ restart = yes
 ALPENGLOW
 fi
 
-# Oil (native package manager)
-OIL_BIN="${ROOT_DIR}/build/native/oil"
-OIL_SRC="${ROOT_DIR}/system/oil"
-if [ "${BUILD_PROFILE}" != "minimal" ] && [ -f "${OIL_BIN}" ]; then
-  cp "${OIL_BIN}" "${ROOTFS_DIR}/usr/local/bin/oil"
-elif [ "${BUILD_PROFILE}" != "minimal" ] && [ -d "${OIL_SRC}" ]; then
-  echo "→ Building Oil (native package manager)..."
-  docker run --rm --platform linux/amd64 -v "${OIL_SRC}:/oil-src" -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
-    apk add --no-cache rust cargo make gcc musl-dev >/dev/null
-    cd /oil-src
-    cargo build --release --no-default-features --features wax 2>/dev/null
-    cp target/release/oil /out/oil 2>/dev/null
-  ' 2>&1 | tail -1
-  if [ -f "${OUT_DIR}/oil" ]; then
-    cp "${OUT_DIR}/oil" "${ROOTFS_DIR}/usr/local/bin/oil"
-    chmod 755 "${ROOTFS_DIR}/usr/local/bin/oil"
-    echo "  oil: ${ROOTFS_DIR}/usr/local/bin/oil"
-  fi
-fi
+# Normalize the generated Toybox shell scripts to the shell shipped as /bin/sh.
+# Syntax checks cannot establish runtime semantics; exercise the POSIX constructs
+# used by the boot scripts separately before checking each script's syntax.
+echo "→ Checking initramfs shell scripts..."
+"${ROOTFS_DIR}/bin/busybox" sh -ec '
+  set -u
+  f() { local_value=$1; [ "$local_value" = ok ]; }
+  value=$(f ok && printf ok)
+  [ "$value" = ok ]
+  for value in one two; do case "$value" in two) break ;; esac; done
+  [ "$value" = two ]
+'
+find "${ROOTFS_DIR}" -type f -exec grep -Il '^#!' {} + | while IFS= read -r script; do
+  IFS= read -r first < "${script}" || continue
+  case "${first}" in
+    '#!/bin/toybox sh'|'#!/usr/bin/toybox sh')
+      sed -i '1c\#!/bin/sh' "${script}"
+      first='#!/bin/sh'
+      ;;
+  esac
+  case "${first}" in
+    '#!/bin/sh')
+      "${ROOTFS_DIR}/bin/busybox" sh -n "${script}" || { echo "shell syntax error: ${script}" >&2; exit 1; }
+      ;;
+    '#!'*sh|'#!'*sh\ *|'#!/usr/bin/env '*sh*)
+      echo "unsupported initramfs shell interpreter: ${script}: ${first}" >&2
+      exit 1
+      ;;
+  esac
+done
 
 # Build initramfs
 echo "→ Building initramfs..."
-case "${INITRAMFS}" in
-  *.zst)
-  (cd "${ROOTFS_DIR}" && find . -print | cpio -o -H newc 2>/dev/null | zstd -6 -T0 > "${INITRAMFS}")
-  ;;
-  *)
-  (cd "${ROOTFS_DIR}" && find . -print | cpio -o -H newc 2>/dev/null | lz4 -l -9 -c > "${INITRAMFS}")
-  ;;
-esac
+. "${ROOT_DIR}/scripts/lib/initramfs-codec-identity.sh"
+initramfs_pack "${ROOTFS_DIR}" "${INITRAMFS}"
 echo "  initramfs: ${INITRAMFS} ($(du -sh "${INITRAMFS}" | cut -f1))"
 echo ""
 
 # FAST kernel: tiny kernel with embedded initramfs
-if [ "${FAST}" = "1" ] && [ "${ARCH}" = "x86_64" ] && command -v docker >/dev/null 2>&1; then
+if [ "${FAST}" = "1" ] && [ "${ARCH}" = "x86_64" ]; then
+  if [ "${INITRAMFS}" != "${OUT_DIR}/initramfs.cpio.lz4" ]; then
+    echo "FAST requires ${OUT_DIR}/initramfs.cpio.lz4" >&2
+    exit 1
+  fi
+  require_cmd docker
   KERNEL_PROFILE=fast sh "${BACKEND_DIR}/scripts/build-kernel-fast.sh" "${OUT_DIR}" "${ROOT_DIR}"
 fi
 

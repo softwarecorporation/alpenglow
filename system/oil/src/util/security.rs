@@ -10,7 +10,7 @@ pub fn insecure_mode() -> bool {
 
 pub fn verify_sha256(data: &[u8], expected: &str) -> Result<()> {
     use sha2::{Digest, Sha256};
-    let actual = format!("{:x}", Sha256::digest(data));
+    let actual = hex::encode(Sha256::digest(data));
     let expected = expected.trim().to_ascii_lowercase();
     if actual != expected {
         return Err(OilError::ChecksumMismatch { expected, actual });
@@ -105,15 +105,10 @@ pub fn resolve_install_dest(prefix: Option<&Path>, relative: &Path) -> Result<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
 
-    static ENV_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
-
+    // Crate-wide env lock: other modules' tests also toggle OIL_* variables.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_MUTEX
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::test_support::home_env_lock()
     }
 
     #[test]
@@ -139,8 +134,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_url_format() {
+        let err1 = validate_download_url("https://").unwrap_err();
+        assert!(err1.to_string().contains("invalid download URL: https://"));
+
+        let err2 = validate_download_url("https:///foo").unwrap_err();
+        assert!(err2.to_string().contains("invalid download URL: https:///foo"));
+    }
+
+    #[test]
     fn rejects_http() {
         assert!(validate_download_url("http://dl-cdn.alpinelinux.org/x.apk").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_url() {
+        assert!(validate_download_url("https://").is_err());
+        assert!(validate_download_url("https:///path/only").is_err());
+        assert!(validate_download_url("https://[1::2::3]/").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_url_authority_with_exact_message() {
+        let err = validate_download_url("https://a b/").unwrap_err();
+        assert_eq!(err.to_string(), "invalid download URL: https://a b/");
+
+        let err2 = validate_download_url("https:///").unwrap_err();
+        assert_eq!(err2.to_string(), "invalid download URL: https:///");
     }
 
     #[test]
@@ -158,6 +178,22 @@ mod tests {
             msg.contains("download host not allowed"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires live HTTPS; run cargo test -p oil get_validated_success -- --ignored"]
+    fn get_validated_success() {
+        use ureq::ResponseExt;
+        // Using an allowed host and a commit-pinned public repo URL avoids a moving fixture.
+        let url = "https://raw.githubusercontent.com/softwarecorporation/alpenglow/64733365c811fed3e0f26db34af35197f150c284/LICENSE";
+        let resp = get_validated(url).expect("failed to fetch from allowed host");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.get_uri().to_string(), url);
+        let body = resp
+            .into_body()
+            .read_to_string()
+            .expect("read response body");
+        assert!(body.starts_with("Mozilla Public License Version 2.0\n"));
     }
 
     #[test]
@@ -221,6 +257,8 @@ mod tests {
 
     #[test]
     fn resolve_install_dest_without_prefix() {
+        // install/main tests set OIL_SYSTEM_PREFIX under the same lock.
+        let _lock = env_lock();
         if std::env::var_os("OIL_SYSTEM_PREFIX").is_some() {
             let exe = std::env::current_exe().expect("current test binary");
             let status = std::process::Command::new(exe)

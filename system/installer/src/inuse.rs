@@ -19,6 +19,7 @@ pub struct MountEntry {
 pub enum InUse {
     Mounted(String),
     HoldsImage,
+    Unknown,
 }
 
 impl InUse {
@@ -26,6 +27,7 @@ impl InUse {
         match self {
             InUse::Mounted(at) => format!("In use, mounted at {at}"),
             InUse::HoldsImage => "Holds the installer image".to_string(),
+            InUse::Unknown => "Cannot check mounted disks".to_string(),
         }
     }
 }
@@ -151,13 +153,17 @@ pub fn resolve_with_sysfs(source: &str, sys_class_block: &Path) -> Vec<String> {
 }
 
 /// Disks currently in use on this machine, keyed by whole-disk name.
-pub fn disks_in_use(image: &Path) -> BTreeMap<String, InUse> {
-    let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+pub fn disks_in_use(image: &Path) -> std::io::Result<BTreeMap<String, InUse>> {
+    let text = fs::read_to_string("/proc/self/mountinfo")?;
+    let mounts = parse_mountinfo(&text);
+    if mounts.is_empty() {
+        return Err(std::io::Error::other("no readable mount entries"));
+    }
     let sys = PathBuf::from("/sys/class/block");
     let image = fs::canonicalize(image).unwrap_or_else(|_| image.to_path_buf());
-    blocked_disks(&parse_mountinfo(&text), &image, &|source| {
+    Ok(blocked_disks(&mounts, &image, &|source| {
         resolve_with_sysfs(source, &sys)
-    })
+    }))
 }
 
 /// The whole-disk name for a target path like `/dev/vda` (`vda`), if it is one.

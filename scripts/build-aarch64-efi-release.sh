@@ -29,9 +29,9 @@ require_cmd() {
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" > "$1.sha256"
+    (cd "${ROOT_DIR}" && sha256sum "build/release/assets/${1##*/}") > "$1.sha256"
   else
-    shasum -a 256 "$1" > "$1.sha256"
+    (cd "${ROOT_DIR}" && shasum -a 256 "build/release/assets/${1##*/}") > "$1.sha256"
   fi
 }
 
@@ -97,7 +97,14 @@ sgdisk -n 1:2048:+"${ESP_SIZE_MB}"M -t 1:EF00 -c 1:ALPENGLOW-EFI "${IMAGE}" >/de
 sgdisk -n 2:0:0 -t 2:8300 -c 2:alpenglow-state "${IMAGE}" >/dev/null
 LOOP_DEV="$(sudo losetup --find --show --partscan "${IMAGE}")"
 sudo mkfs.vfat -F 32 -n ALP_EFI "${LOOP_DEV}p1" >/dev/null
-sudo mkfs.bcachefs -L alpenglow-state "${LOOP_DEV}p2" >/dev/null
+# /state compression is a format-time default (editions.toml state_compression);
+# it lives in the superblock, so mounts need no extra option. fast: none.
+STATE_MKFS_OPTS=""
+case "${STATE_COMPRESSION:-none}" in
+  none) ;;
+  *) STATE_MKFS_OPTS="--compression=${STATE_COMPRESSION}" ;;
+esac
+sudo mkfs.bcachefs ${STATE_MKFS_OPTS} -L alpenglow-state "${LOOP_DEV}p2" >/dev/null
 sudo mount "${LOOP_DEV}p1" "${MNT_ESP}"
 sudo mkdir -p "${MNT_ESP}/EFI/BOOT" "${MNT_ESP}/EFI/Alpenglow"
 sudo cp "${LIMINE_DIR}/BOOTAA64.EFI" "${MNT_ESP}/EFI/BOOT/BOOTAA64.EFI"
@@ -107,6 +114,7 @@ sudo cp "${INITRAMFS}" "${MNT_ESP}/EFI/Alpenglow/initramfs.cpio.gz"
 sudo umount "${MNT_ESP}"
 sudo losetup -d "${LOOP_DEV}"
 LOOP_DEV=""
+python3 "${ROOT_DIR}/scripts/check-release-architecture.py" --uefi-image "${IMAGE}"
 
 zstd -T0 -6 -c "${IMAGE}" > "${COMPRESSED_IMAGE}"
 rm -f "${IMAGE}"
@@ -118,6 +126,7 @@ echo "==> Packing live installer initramfs"
 mkdir -p "${LIVE_ROOT}/run/alpenglow" "${LIVE_ROOT}/usr/bin"
 cp "${INSTALLER}" "${LIVE_ROOT}/usr/bin/alpenglow-install"
 cp "${COMPRESSED_IMAGE}" "${LIVE_ROOT}/run/alpenglow/alpenglow.img.zst"
+python3 "${ROOT_DIR}/scripts/check-release-architecture.py" aarch64 "${LIVE_ROOT}" "${KERNEL}"
 ( cd "${LIVE_ROOT}" && find . -print | cpio -o -H newc 2>/dev/null | gzip -1 > "${LIVE_INITRAMFS}" )
 rm -rf "${LIVE_ROOT}"
 LIVE_ROOT=""
