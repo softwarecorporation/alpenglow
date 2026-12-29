@@ -75,10 +75,10 @@ docker run --rm --platform linux/amd64 \
     PROFILE="'"${PROFILE}"'"
     case "${PROFILE}" in
       fast)
-        cat /kcfg/aarch64-fast.config >> .config 2>/dev/null || true
+        cat /kcfg/aarch64-fast.config >> .config
         ;;
       minimal)
-        cat /kcfg/minimal.config >> .config 2>/dev/null || true
+        cat /kcfg/minimal.config >> .config
         ;;
       desktop)
         cat /kcfg/desktop.config >> .config 2>/dev/null || true
@@ -103,7 +103,20 @@ docker run --rm --platform linux/amd64 \
     # aarch64 kernels are gzip-compressed; lz4 is not supported for Image.gz
     ./scripts/config --set-str CONFIG_INITRAMFS_SOURCE ""
 
+    # Alpine virt ships these as modules. The appliance has no module tree:
+    # the installer and /state need the disk, and sdhcp needs packet sockets.
+    required=""
+    if [ "${PROFILE}" != desktop ]; then
+      required="EFI_STUB RD_GZIP SERIAL_AMBA_PL011_CONSOLE EFI_PARTITION VIRTIO_PCI VIRTIO_MMIO VIRTIO_BLK"
+      if [ "${PROFILE}" = minimal ]; then
+        required="${required} BCACHEFS_FS VIRTIO_NET PACKET ZRAM"
+      fi
+      for opt in ${required}; do ./scripts/config --enable "${opt}"; done
+    fi
     make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig >/dev/null 2>&1
+    for opt in ${required}; do
+      grep -qx "CONFIG_${opt}=y" .config || { echo "aarch64 ${PROFILE}: CONFIG_${opt} not built in" >&2; exit 1; }
+    done
     echo "→ compiling Image.gz (this can take several minutes)..."
     make -j"'"${JOBS}"'" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image.gz
     cp arch/arm64/boot/Image.gz /out/vmlinuz

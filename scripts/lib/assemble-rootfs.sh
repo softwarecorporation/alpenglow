@@ -4,11 +4,15 @@
 # Expects ROOTFS_DIR, OUT_DIR, ROOT_DIR, BACKEND_DIR, BUILD_PROFILE, FAST, and toybox_has.
 set -eu
 
+SERIAL_TTY=ttyS0
+[ "${ARCH:-x86_64}" != aarch64 ] || SERIAL_TTY=ttyAMA0
+SHELL_SERVICE="shell-${SERIAL_TTY}"
+
 _assemble_qemu_mount_units() {
   mkdir -p "${ROOTFS_DIR}/etc/dinit.d"
-  cat > "${ROOTFS_DIR}/etc/dinit.d/shell-ttyS0" << 'SHELL'
+  cat > "${ROOTFS_DIR}/etc/dinit.d/${SHELL_SERVICE}" << SHELL
 type = process
-command = /bin/toybox getty -L -l /usr/local/bin/alpenglow-login 115200 ttyS0 vt100
+command = /bin/toybox getty -L -l /usr/local/bin/alpenglow-login 115200 ${SERIAL_TTY} vt100
 restart = yes
 depends-on = mount-filesystems
 SHELL
@@ -130,12 +134,14 @@ SCRIPT
     cp "${OUT_DIR}/alpenglow-init" "${ROOTFS_DIR}/init"
     chmod 755 "${ROOTFS_DIR}/init"
   else
-    cat > "${ROOTFS_DIR}/init" << 'INIT'
+    cat > "${ROOTFS_DIR}/init" << INIT
 #!/bin/toybox sh
 /bin/toybox mount -t proc proc /proc
 /bin/toybox mount -t sysfs sysfs /sys
 /bin/toybox mount -t devtmpfs devtmpfs /dev
-exec </dev/ttyS0 >/dev/ttyS0 2>&1
+exec </dev/${SERIAL_TTY} >/dev/${SERIAL_TTY} 2>&1
+INIT
+    cat >> "${ROOTFS_DIR}/init" << 'INIT'
 /bin/toybox mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run
 /bin/toybox mkdir -p /dev/shm /tmp 2>/dev/null
 /bin/toybox chmod 01777 /dev/shm /tmp
@@ -313,13 +319,14 @@ _assemble_network_payloads() {
 _assemble_oil_runtime() {
   [ -f "${ROOTFS_DIR}/usr/local/bin/oil" ] || return 0
   mkdir -p "${ROOTFS_DIR}/opt/oil" "${ROOTFS_DIR}/lib" "${ROOTFS_DIR}/etc/profile.d"
-  # Alpine binaries load /lib/ld-musl-x86_64.so.1; the musl package puts it
+  # Alpine binaries load /lib/ld-musl-<arch>.so.1; the musl package puts it
   # under /opt/oil/lib. Static images have no loader of their own.
-  if [ ! -e "${ROOTFS_DIR}/lib/ld-musl-x86_64.so.1" ] && [ ! -L "${ROOTFS_DIR}/lib/ld-musl-x86_64.so.1" ]; then
-    ln -s /opt/oil/lib/ld-musl-x86_64.so.1 "${ROOTFS_DIR}/lib/ld-musl-x86_64.so.1"
+  loader="ld-musl-${ARCH:-x86_64}"
+  if [ ! -e "${ROOTFS_DIR}/lib/${loader}.so.1" ] && [ ! -L "${ROOTFS_DIR}/lib/${loader}.so.1" ]; then
+    ln -s "/opt/oil/lib/${loader}.so.1" "${ROOTFS_DIR}/lib/${loader}.so.1"
   fi
   printf '%s\n' /opt/oil/lib /opt/oil/usr/lib /lib /usr/lib /usr/local/lib \
-    > "${ROOTFS_DIR}/etc/ld-musl-x86_64.path"
+    > "${ROOTFS_DIR}/etc/${loader}.path"
   cat > "${ROOTFS_DIR}/etc/profile.d/oil.sh" << 'OILPATH'
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/oil/usr/sbin:/opt/oil/usr/bin:/opt/oil/sbin:/opt/oil/bin"
 export PATH
@@ -349,7 +356,7 @@ _assemble_lean_service_units() {
   # The console waits for the /state attempt so the first-login password can
   # be kept there. Release images require state; dev boots may stay RAM-only.
   if [ "${ALPENGLOW_REQUIRE_STATE:-0}" != "1" ]; then
-    printf 'waits-for = state-mount\n' >> "${d}/shell-ttyS0"
+    printf 'waits-for = state-mount\n' >> "${d}/${SHELL_SERVICE}"
     # Diskless boots are valid: no state partition means RAM-only, said aloud.
     cat > "${d}/state-mount" << 'UNIT'
 type = scripted
@@ -433,7 +440,7 @@ _assemble_native_boot_services() {
   case "${BUILD_PROFILE}" in
     minimal)
       # boot + SSH + time + logs; each only if its binary was built.
-      BOOT_SERVICES="shell-ttyS0 mount-filesystems state-mount"
+      BOOT_SERVICES="${SHELL_SERVICE} mount-filesystems state-mount"
       [ -f "${ROOTFS_DIR}/etc/dinit.d/networking" ] && [ -x "${ROOTFS_DIR}/usr/sbin/sdhcp" ] && BOOT_SERVICES="${BOOT_SERVICES} networking"
       toybox_has syslogd && BOOT_SERVICES="${BOOT_SERVICES} syslogd"
       toybox_has crond && BOOT_SERVICES="${BOOT_SERVICES} crond"
@@ -444,7 +451,7 @@ _assemble_native_boot_services() {
       [ -x "${ROOTFS_DIR}/usr/sbin/dnsmasq" ] && BOOT_SERVICES="${BOOT_SERVICES} dnsmasq"
       ;;
     standard)
-      BOOT_SERVICES="shell-ttyS0 mount-filesystems networking syslogd crond"
+      BOOT_SERVICES="${SHELL_SERVICE} mount-filesystems networking syslogd crond"
       toybox_has udhcpc || BOOT_SERVICES="$(printf '%s\n' "${BOOT_SERVICES}" | sed 's/ networking//')"
       toybox_has syslogd || BOOT_SERVICES="$(printf '%s\n' "${BOOT_SERVICES}" | sed 's/ syslogd//')"
       toybox_has crond || BOOT_SERVICES="$(printf '%s\n' "${BOOT_SERVICES}" | sed 's/ crond//')"
@@ -457,7 +464,7 @@ _assemble_native_boot_services() {
       [ -f "${ROOTFS_DIR}/usr/sbin/dnsmasq" ] && BOOT_SERVICES="${BOOT_SERVICES} dnsmasq"
       ;;
     desktop)
-      BOOT_SERVICES="shell-ttyS0 mount-filesystems"
+      BOOT_SERVICES="${SHELL_SERVICE} mount-filesystems"
       [ -f "${ROOTFS_DIR}/usr/local/bin/alpenglow-kernelctl" ] && BOOT_SERVICES="${BOOT_SERVICES} alpenglow-kernel-policy"
       [ -f "${ROOTFS_DIR}/usr/local/bin/alpenglow-netd" ] && BOOT_SERVICES="${BOOT_SERVICES} alpenglow-netd"
       [ -f "${ROOTFS_DIR}/usr/local/bin/alpenglow-zramctl-zig" ] && BOOT_SERVICES="${BOOT_SERVICES} alpenglow-zram"
@@ -475,9 +482,9 @@ _assemble_native_boot_services() {
 
 _assemble_qemu_serial_login() {
   _assemble_qemu_mount_units
-  ln -sf "/etc/dinit.d/shell-ttyS0" "${ROOTFS_DIR}/etc/dinit.d/boot.d/shell-ttyS0" 2>/dev/null || true
-  if ! grep -q 'depends-on = shell-ttyS0' "${ROOTFS_DIR}/etc/dinit.d/boot" 2>/dev/null; then
-    printf 'depends-on = shell-ttyS0\n' >> "${ROOTFS_DIR}/etc/dinit.d/boot"
+  ln -sf "/etc/dinit.d/${SHELL_SERVICE}" "${ROOTFS_DIR}/etc/dinit.d/boot.d/${SHELL_SERVICE}" 2>/dev/null || true
+  if ! grep -q "depends-on = ${SHELL_SERVICE}" "${ROOTFS_DIR}/etc/dinit.d/boot" 2>/dev/null; then
+    printf 'depends-on = %s\n' "${SHELL_SERVICE}" >> "${ROOTFS_DIR}/etc/dinit.d/boot"
   fi
   if ! grep -q '^root:' "${ROOTFS_DIR}/etc/passwd" 2>/dev/null; then
     _assemble_boot_native_passwd
@@ -508,7 +515,7 @@ _native_service_runnable() (
   command="$(sed -n 's/^[[:space:]]*command[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' "${unit}" | head -n 1)"
   [ -n "${command}" ] && _native_executable "${command}" || return 1
   if [ "${command}" = /bin/toybox ]; then
-    applet="$(sed -n 's/^[[:space:]]*command[[:space:]]*=[[:space:]]*\/bin\/toybox[[:space:]]\+\([^[:space:]]*\).*/\1/p' "${unit}" | head -n 1)"
+    applet="$(sed -nE 's/^[[:space:]]*command[[:space:]]*=[[:space:]]*\/bin\/toybox[[:space:]]+([^[:space:]]*).*/\1/p' "${unit}" | head -n 1)"
     [ -n "${applet}" ] && toybox_has "${applet}" || return 1
   fi
   if [ "$(head -c 2 "${ROOTFS_DIR}${command}" 2>/dev/null || true)" = '#!' ]; then
@@ -541,7 +548,7 @@ _native_service_runnable() (
 )
 
 _assemble_native_filter_services() {
-  services="$(sed -n 's/^\(depends-on\|waits-for\) = //p' "${ROOTFS_DIR}/etc/dinit.d/boot")"
+  services="$(sed -nE 's/^(depends-on|waits-for) = //p' "${ROOTFS_DIR}/etc/dinit.d/boot")"
   BOOT_SERVICES=""
   for service in ${services}; do
     if [ "${service}" = state-mount ] || _native_service_runnable "${service}"; then
@@ -556,7 +563,7 @@ _assemble_native_filter_services() {
 
 _assemble_native_validate_services() {
   _native_executable /bin/true || { echo 'native boot command is not runnable: /bin/true' >&2; return 1; }
-  for service in $(sed -n 's/^\(depends-on\|waits-for\) = //p' "${ROOTFS_DIR}/etc/dinit.d/boot"); do
+  for service in $(sed -nE 's/^(depends-on|waits-for) = //p' "${ROOTFS_DIR}/etc/dinit.d/boot"); do
     if ! _native_service_runnable "${service}"; then
       echo "native boot service is not runnable: ${service}" >&2
       return 1
@@ -566,15 +573,19 @@ _assemble_native_validate_services() {
 
 _assemble_minimal_rootfs() {
   _assemble_qemu_mount_units
+  if [ -n "${WORLD_FILE:-}" ]; then
+    mkdir -p "${ROOTFS_DIR}/etc/alpenglow"
+    cp "${BACKEND_DIR}/${WORLD_FILE}" "${ROOTFS_DIR}/etc/alpenglow/world"
+  fi
   if [ "${ALPENGLOW_REQUIRE_STATE:-0}" = "1" ]; then
     cp "${BACKEND_DIR}/dinit/state-mount" "${ROOTFS_DIR}/etc/dinit.d/state-mount"
     printf '%s\n' 'depends-on = mount-filesystems' >> "${ROOTFS_DIR}/etc/dinit.d/state-mount"
-    printf '%s\n' 'depends-on = state-mount' >> "${ROOTFS_DIR}/etc/dinit.d/shell-ttyS0"
+    printf '%s\n' 'depends-on = state-mount' >> "${ROOTFS_DIR}/etc/dinit.d/${SHELL_SERVICE}"
     cp "${BACKEND_DIR}/scripts/mount-state.sh" "${BACKEND_DIR}/scripts/mount-state-paths.sh" "${ROOTFS_DIR}/usr/local/bin/"
     mkdir -p "${ROOTFS_DIR}/home" "${ROOTFS_DIR}/var/lib/alpenglow" "${ROOTFS_DIR}/var/cache/alpenglow" "${ROOTFS_DIR}/var/log/alpenglow"
   fi
   if [ "${FAST:-0}" = "1" ]; then
-    BOOT_SERVICES="shell-ttyS0 mount-filesystems"
+    BOOT_SERVICES="${SHELL_SERVICE} mount-filesystems"
     [ "${ALPENGLOW_REQUIRE_STATE:-0}" != "1" ] || BOOT_SERVICES="state-mount ${BOOT_SERVICES}"
     _wire_boot_services
     _assemble_boot_native_passwd
@@ -627,7 +638,7 @@ _assemble_production_rootfs() {
   _assemble_oil_runtime
   _assemble_common_rootfs_tail
   if [ -f "${ROOTFS_DIR}/etc/dinit.d/state-mount" ]; then
-    printf '%s\n' 'waits-for = state-mount' >> "${ROOTFS_DIR}/etc/dinit.d/shell-ttyS0"
+    printf '%s\n' 'waits-for = state-mount' >> "${ROOTFS_DIR}/etc/dinit.d/${SHELL_SERVICE}"
   fi
   _assemble_native_filter_services
   _assemble_native_validate_services
