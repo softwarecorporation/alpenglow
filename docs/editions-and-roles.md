@@ -29,7 +29,7 @@ bcachefs left mainline in Linux 6.18. `system/backends/appliance/kernel/patches/
 ALPENGLOW_EDITION=fast
 ALPENGLOW_EDITION=potato
 ALPENGLOW_EDITION=desktop ALPENGLOW_FLEET=1
-ALPENGLOW_EDITION=internet ALPENGLOW_KIOSK=1
+ALPENGLOW_EDITION=internet
 ALPENGLOW_ARTIFACT=tar sh scripts/export-container.sh
 sh scripts/edition-resolve.sh --list
 ```
@@ -40,7 +40,7 @@ Aliases and flags (not public SKUs):
 
 - `minimal` — resolves to `potato`
 - `standard` — `potato` plus the toolchain world (`BUILD_PROFILE=standard`, `packages-standard.txt`)
-- `kiosk` — `internet` plus lock (`ALPENGLOW_KIOSK=1` / `ALPENGLOW_SESSION=cage`)
+- `kiosk` requests a locked `internet` session with Cage. Native image builds reject `kiosk` and `ALPENGLOW_KIOSK=1` because they start a serial login and do not provision a kiosk app.
 - `fleet` — `ALPENGLOW_FLEET=1` on desktop (no agent in tree)
 - `container` — potato artifact (`scripts/export-container.sh` / `ALPENGLOW_ARTIFACT=oci|tar`)
 - `potatoes`, `desktop-lite`, `embedded`, `containers` — resolve to `potato`

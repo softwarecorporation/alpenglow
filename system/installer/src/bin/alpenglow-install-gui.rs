@@ -306,7 +306,13 @@ fn main() {
                 };
                 let outcome =
                     install_image_to_disk_verified(&source, &target, &confirmation, report)
-                        .map_err(|err| err.to_string());
+                        .map_err(|err| err.to_string())
+                        .and_then(|result| match result {
+                            (_, GptOutcome::NotGpt) => {
+                                Err("The partition table is missing.".into())
+                            }
+                            _ => Ok(result),
+                        });
                 // A safely skipped backup partition table is worth mentioning. Write and sync
                 // errors, including failures during relocation, must not report success.
                 let gpt_note = outcome.as_ref().ok().and_then(|(_, gpt)| match gpt {

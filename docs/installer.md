@@ -25,10 +25,11 @@ The look is the repo's near-black mono theme with a slight Dracula accent.
   (partitions, device-mapper/RAID, multi-device filesystems). Any disk with a mounted filesystem
   is blocked, and so is the disk holding the installer image. The check runs again right before
   writing.
-- **The image must be complete.** Before writing, the GUI checks the open disk's logical
-  sector size (512 bytes), both GPT checksums and entry tables, partition bounds and the
-  full decompressed size against disk capacity. Keep the source file unchanged. The installer
-  does not take a snapshot or authenticate the image.
+- **The installer writes the image it checked.** It makes a private compressed copy in the
+  temporary directory. Leave enough space for that copy. Before writing, it checks the disk's
+  logical sector size (512 bytes), the protective MBR, both GPT headers and entry tables,
+  partition bounds, and the decompressed size against disk capacity. These checks do not
+  authenticate the image.
 - **The write is verified.** The image is hashed (SHA-256) while it is written, then the disk is
   re-read and compared. The page cache is dropped first (`posix_fadvise(DONTNEED)`, and
   `BLKFLSBUF` on block devices): udev/blkid often keep a device open, and then a naive read-back
@@ -51,6 +52,7 @@ Never test against a real disk. Use a disposable Linux VM with a blank virtual d
 host disks attached. Run `alpenglow-install-gui image.img.zst` inside the VM. Select the blank
 disk on **Disk** and type its name on **Summary**. The GUI does not list loop devices.
 
-CI: `installer-gui` (build, tests, the loop-device verification test, live-root library
-coverage), `installer-gui-aarch64` (musl build and a headless-compositor smoke), and
-`installer-gui-aarch64-qemu` (boots the aarch64 desktop kernel and runs the GUI).
+In CI, `rust-core` checks disk safety on disposable loop devices. `installer-gui` builds
+and tests the GUI and checks the libraries in the live image. `installer-gui-aarch64` tests
+the musl build under a headless compositor. `installer-gui-aarch64-qemu` boots the aarch64
+desktop kernel and runs the GUI.

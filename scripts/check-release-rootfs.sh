@@ -34,12 +34,23 @@ else
   problem "/etc/shadow missing"
 fi
 
+bin="${ROOTFS}/usr/local/bin"
+applets="alpenglow-kernelctl alpenglow-netd alpenglow-zramctl-zig alpenglow-pressurectl-zig"
 if [ "${FAST}" = "1" ]; then
+  for name in alpenglow-ctl ${applets}; do
+    [ ! -e "${bin}/${name}" ] && [ ! -L "${bin}/${name}" ] || problem "fast must not ship ${name}"
+  done
   # Zero overhead: nothing optional may start.
   for svc in dropbear chronyd dnsmasq networking state-mount; do
     boot_has "${svc}" && problem "fast must not start ${svc}"
   done
 else
+  [ -f "${bin}/alpenglow-ctl" ] && [ ! -L "${bin}/alpenglow-ctl" ] && [ -x "${bin}/alpenglow-ctl" ] ||
+    problem "alpenglow-ctl must be a regular executable"
+  for name in ${applets}; do
+    [ -L "${bin}/${name}" ] && [ "$(readlink "${bin}/${name}")" = alpenglow-ctl ] && [ -x "${bin}/${name}" ] ||
+      problem "${name} must be a relative link to executable alpenglow-ctl"
+  done
   for pair in dropbear:dropbear chrony:chronyd dnsmasq:dnsmasq; do
     pkg="${pair%%:*}"
     svc="${pair#*:}"

@@ -38,7 +38,7 @@ jobs:
       - name: Check Rust core
         run: scripts/ci-rust-core.sh
       - name: Install loop-device test dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq strace zstd
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gdisk strace zstd
       - name: Check installer disk safety
         run: sh scripts/test-installer-disk-safety.sh
 
@@ -54,10 +54,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build and test installer GUI
         run: cargo test --locked -p alpenglow-installer --features gui
-      - name: Check write verification against a real block device
-        run: |
-          test_bin=$(cargo test --locked -p alpenglow-installer --features gui --test loop_verify --no-run --message-format=json | jq -er 'select(.target.name == "loop_verify" and .executable != null) | .executable')
-          sudo "$test_bin" --ignored --nocapture
       - name: Check live-root library coverage
         run: |
           sh scripts/build-x86_64-gui.sh "$RUNNER_TEMP/installer"

@@ -713,21 +713,6 @@ esac
 if [ "${STATE_SNAPSHOTS:-0}" = "1" ]; then
   : > "${ROOTFS_DIR}/etc/alpenglow/state-snapshots"
 fi
-if [ "${FAST}" != "1" ]; then
-  for pair in \
-    "alpenglow-ctl/alpenglow-kernelctl:alpenglow-kernelctl" \
-    "alpenglow-ctl/alpenglow-netd-zig:alpenglow-netd" \
-    "alpenglow-ctl/alpenglow-zramctl-zig:alpenglow-zramctl-zig" \
-    "alpenglow-ctl/alpenglow-pressurectl-zig:alpenglow-pressurectl-zig"
-  do
-    src="${pair%%:*}"
-    dst="${pair##*:}"
-    if [ -f "${OUT_DIR}/${src%/*}/bin/${src#*/}" ]; then
-      cp "${OUT_DIR}/${src%/*}/bin/${src#*/}" "${ROOTFS_DIR}/usr/local/bin/${dst}"
-      chmod 755 "${ROOTFS_DIR}/usr/local/bin/${dst}"
-    fi
-  done
-fi
 
 # Oil (native package manager): every edition but fast. Built here and
 # installed into the rootfs by assemble_rootfs_config.

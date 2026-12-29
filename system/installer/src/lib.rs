@@ -49,6 +49,7 @@ pub struct DiskIdentity {
     pub model: String,
     pub size_bytes: u64,
     pub removable: bool,
+    kernel_name: String,
     device: u64,
     inode: u64,
     rdev: u64,
@@ -101,6 +102,8 @@ fn disk_identity(path: &Path, metadata: &fs::Metadata) -> Result<DiskIdentity, I
         model,
         size_bytes,
         removable,
+        kernel_name: inuse::disk_name(&sysfs)
+            .ok_or_else(|| InstallError::InvalidTarget(inuse::InUse::Unknown.label()))?,
         device: metadata.dev(),
         inode: metadata.ino(),
         rdev: metadata.rdev(),
@@ -458,7 +461,7 @@ pub fn install_image_maybe_compressed(
 fn install_image_inner(
     source: &Path,
     target: InstallTarget<'_>,
-    compressed: bool,
+    mut compressed: bool,
     verify: bool,
     mut on_progress: impl FnMut(InstallProgress),
 ) -> Result<(u64, File), InstallError> {
@@ -507,6 +510,12 @@ fn install_image_inner(
                 "disk identity changed; select it again".into(),
             ));
         }
+        if verify {
+            // Match the open device, not a /dev alias that could have changed since selection.
+            if let Some(reason) = inuse::disks_in_use(source)?.get(&expected.kernel_name) {
+                return Err(InstallError::InvalidTarget(reason.label()));
+            }
+        }
     }
     if is_block_device(&output_metadata) != is_block
         || (!is_block && !(allow_regular_file && output_metadata.is_file()))
@@ -546,15 +555,36 @@ fn install_image_inner(
         // The generic copy and verification APIs also accept arbitrary raw data.
         let image_size = if verify && expected_disk.is_some() {
             let sector_size = gpt::logical_sector_size(&output)?;
+            // An open source descriptor still permits in-place edits. Validate and write
+            // the same anonymous snapshot. Keep it compressed on the live system's tmpfs.
+            let mut snapshot = tempfile::tempfile()?;
+            let mut original = Read::by_ref(&mut input).take(source_metadata.len());
             if compressed {
-                gpt::check_image(
-                    zstd::stream::Decoder::new(&mut input)?,
-                    capacity,
-                    sector_size,
-                )?
+                io::copy(&mut original, &mut snapshot)?;
             } else {
-                gpt::check_image(&mut input, capacity, sector_size)?
+                if source_metadata.len() > capacity {
+                    return Err(InstallError::InvalidTarget(
+                        "the image exceeds the disk size".into(),
+                    ));
+                }
+                zstd::stream::copy_encode(&mut original, &mut snapshot, 1)?;
+                compressed = true;
             }
+            if original.limit() != 0
+                || input.read(&mut [0])? != 0
+                || input.metadata()?.modified()? != source_metadata.modified()?
+            {
+                return Err(InstallError::Io(io::Error::other(
+                    "source image changed during preflight",
+                )));
+            }
+            snapshot.rewind()?;
+            input = snapshot;
+            gpt::check_image(
+                zstd::stream::Decoder::new(&mut input)?,
+                capacity,
+                sector_size,
+            )?
         } else if compressed {
             io::copy(
                 &mut zstd::stream::Decoder::new(&mut input)?,

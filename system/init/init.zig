@@ -1,15 +1,15 @@
 const std = @import("std");
 
+const AT_FDCWD: usize = @bitCast(@as(isize, std.os.linux.AT.FDCWD));
 var SHM_OPTS: [64:0]u8 = undefined;
 
 fn shm_mount_opts() [*:0]const u8 {
-    const AT_FDCWD: i64 = -100;
     const O_RDONLY: u32 = 0;
-    const fd = std.os.linux.syscall3(.openat, @as(u64, @bitCast(AT_FDCWD)), @intFromPtr("/proc/meminfo"), O_RDONLY);
+    const fd = std.os.linux.syscall3(.openat, AT_FDCWD, @intFromPtr("/proc/meminfo"), O_RDONLY);
     if (syserr2errno(fd) != .SUCCESS) return "mode=1777,size=256m";
     var buf: [1024]u8 = undefined;
-    const n = std.os.linux.syscall3(.read, @as(usize, @intCast(fd)), @intFromPtr(&buf), buf.len);
-    _ = std.os.linux.syscall1(.close, @as(usize, @intCast(fd)));
+    const n = std.os.linux.syscall3(.read, fd, @intFromPtr(&buf), buf.len);
+    _ = std.os.linux.syscall1(.close, fd);
     if (syserr2errno(n) != .SUCCESS) return "mode=1777,size=256m";
     var i: usize = 0;
     var total: u64 = 0;
@@ -30,13 +30,13 @@ fn shm_mount_opts() [*:0]const u8 {
     return &SHM_OPTS;
 }
 
-fn syserr2errno(ret: u64) std.os.linux.E {
-    const signed: i64 = @bitCast(ret);
-    if (signed >= 0) return .SUCCESS;
-    return @enumFromInt(-signed);
+fn syserr2errno(ret: usize) std.os.linux.E {
+    // Zig 0.15 exposes the raw Linux decoder on E, independent of the host libc.
+    if (@hasDecl(std.os.linux, "errno")) return std.os.linux.errno(ret);
+    return std.os.linux.E.init(ret);
 }
 
-fn mount(src: [*:0]const u8, target: [*:0]const u8, fstype: [*:0]const u8, flags: u64, data: ?*anyopaque) !void {
+fn mount(src: [*:0]const u8, target: [*:0]const u8, fstype: [*:0]const u8, flags: usize, data: ?*anyopaque) !void {
     const ret = std.os.linux.syscall5(
         .mount,
         @intFromPtr(src),
@@ -51,15 +51,14 @@ fn mount(src: [*:0]const u8, target: [*:0]const u8, fstype: [*:0]const u8, flags
 }
 
 fn mkdir(path: [*:0]const u8, mode: u32) void {
-    _ = std.os.linux.syscall3(.mkdirat, @as(u64, @bitCast(@as(i64, -100))), @intFromPtr(path), mode);
+    _ = std.os.linux.syscall3(.mkdirat, AT_FDCWD, @intFromPtr(path), mode);
 }
 
 fn write_console(msg: []const u8) void {
-    const fd = std.os.linux.syscall3(.openat, @as(u64, @bitCast(@as(i64, -100))), @intFromPtr("/dev/console"), 0x101);
-    if (fd >= 0) {
-        _ = std.os.linux.syscall3(.write, @as(usize, @intCast(fd)), @intFromPtr(msg.ptr), msg.len);
-        _ = std.os.linux.syscall1(.close, @as(usize, @intCast(fd)));
-    }
+    const fd = std.os.linux.syscall3(.openat, AT_FDCWD, @intFromPtr("/dev/console"), 0x101);
+    if (syserr2errno(fd) != .SUCCESS) return;
+    _ = std.os.linux.syscall3(.write, fd, @intFromPtr(msg.ptr), msg.len);
+    _ = std.os.linux.syscall1(.close, fd);
 }
 
 fn exec_dinit() noreturn {
@@ -78,7 +77,7 @@ fn exec_dinit() noreturn {
     _ = std.os.linux.syscall4(
         .reboot,
         0xfee1dead, // LINUX_REBOOT_MAGIC1
-        672274793,  // LINUX_REBOOT_MAGIC2
+        672274793, // LINUX_REBOOT_MAGIC2
         0x01234567, // LINUX_REBOOT_CMD_RESTART
         0,
     );
@@ -97,7 +96,7 @@ pub fn main() void {
     mkdir("/dev", 0o755);
     mount("devtmpfs", "/dev", "devtmpfs", 0, null) catch {};
 
-    const tmpfs_flags: u64 = std.os.linux.MS.NOSUID | std.os.linux.MS.NODEV | std.os.linux.MS.NOEXEC;
+    const tmpfs_flags: usize = std.os.linux.MS.NOSUID | std.os.linux.MS.NODEV | std.os.linux.MS.NOEXEC;
 
     mkdir("/run", 0o755);
     mount("tmpfs", "/run", "tmpfs", tmpfs_flags, @ptrFromInt(@intFromPtr("mode=0755"))) catch {};
@@ -116,6 +115,10 @@ pub fn main() void {
     exec_dinit();
 }
 
+test "AT_FDCWD represents -100 in a native syscall word" {
+    try std.testing.expectEqual(-100, @as(isize, @bitCast(AT_FDCWD)));
+}
+
 test "syserr2errno handles success and error values" {
     const testing = std.testing;
 
@@ -126,9 +129,18 @@ test "syserr2errno handles success and error values" {
 
     // Error values (< 0)
     // EPERM is 1, so -1 represents -EPERM
-    try testing.expectEqual(.PERM, syserr2errno(@as(u64, @bitCast(@as(i64, -1)))));
+    try testing.expectEqual(.PERM, syserr2errno(@bitCast(@as(isize, -1))));
     // ENOENT is 2, so -2 represents -ENOENT
-    try testing.expectEqual(.NOENT, syserr2errno(@as(u64, @bitCast(@as(i64, -2)))));
+    try testing.expectEqual(.NOENT, syserr2errno(@bitCast(@as(isize, -2))));
     // EACCES is 13, so -13 represents -EACCES
-    try testing.expectEqual(.ACCES, syserr2errno(@as(u64, @bitCast(@as(i64, -13)))));
+    try testing.expectEqual(.ACCES, syserr2errno(@bitCast(@as(isize, -13))));
+}
+
+test "only the top 4095 native syscall words encode errors" {
+    const testing = std.testing;
+    try testing.expect(syserr2errno(@bitCast(@as(isize, -4095))) != .SUCCESS);
+    try testing.expectEqual(.SUCCESS, syserr2errno(@bitCast(@as(isize, -4096))));
+    try testing.expectEqual(.SUCCESS, syserr2errno(0x8000_0000));
+    const expected: std.os.linux.E = if (@bitSizeOf(usize) == 32) .PERM else .SUCCESS;
+    try testing.expectEqual(expected, syserr2errno(0xffff_ffff));
 }

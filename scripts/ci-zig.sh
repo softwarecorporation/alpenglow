@@ -32,4 +32,8 @@ echo "ci-zig: running alpenglow-ctl tests..."
 (cd "${REPO_ROOT}/system/alpenglow-ctl" && zig build test ${RELEASE_FLAG}) 2>&1
 echo "ci-zig: alpenglow-ctl tests OK"
 
+echo "ci-zig: checking native and 32-bit init syscall words..."
+zig test "${REPO_ROOT}/system/init/init.zig"
+zig build-exe "${REPO_ROOT}/system/init/init.zig" -target arm-linux-musleabi -O ReleaseSmall -fno-emit-bin
+
 printf 'ci-zig: ok\n'

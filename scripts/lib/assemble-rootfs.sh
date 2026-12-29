@@ -645,6 +645,22 @@ _assemble_production_rootfs() {
 }
 
 assemble_rootfs_config() {
+  # Both native paths start a serial getty. Neither provisions a kiosk app.
+  if [ "${SHELL_LOGIN:-1}" = 0 ] || [ "${ALPENGLOW_KIOSK:-0}" = 1 ]; then
+    echo 'Cannot build a locked native image: no kiosk app is provisioned and serial login is enabled.' >&2
+    return 1
+  fi
+
+  # Install the argv[0] names before service selection. Relative links work
+  # in both the staged tree and the unpacked initramfs.
+  if [ "${FAST:-0}" != "1" ] && [ -f "${OUT_DIR}/alpenglow-ctl/bin/alpenglow-ctl" ]; then
+    cp "${OUT_DIR}/alpenglow-ctl/bin/alpenglow-ctl" "${ROOTFS_DIR}/usr/local/bin/alpenglow-ctl"
+    chmod 755 "${ROOTFS_DIR}/usr/local/bin/alpenglow-ctl"
+    for applet in alpenglow-kernelctl alpenglow-netd alpenglow-zramctl-zig alpenglow-pressurectl-zig; do
+      ln -sf alpenglow-ctl "${ROOTFS_DIR}/usr/local/bin/${applet}"
+    done
+  fi
+
   if [ "${BUILD_PROFILE}" = "minimal" ] || [ "${FAST:-0}" = "1" ]; then
     _assemble_minimal_rootfs
   else
