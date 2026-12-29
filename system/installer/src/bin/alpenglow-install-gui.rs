@@ -23,7 +23,8 @@ fn is_install_disk_name(name: &str) -> bool {
 #[cfg(feature = "gui")]
 fn main() {
     use alpenglow_installer::{
-        inspect_install_disk, install_image_to_disk, parse_install_args, DiskIdentity,
+        gpt::GptOutcome, inspect_install_disk, install_image_to_disk_verified, parse_install_args,
+        DiskIdentity,
     };
     use crepuscularity_gpui::prelude::*;
     use gpui::{bounds, point, size, App, Application, ClickEvent};
@@ -160,8 +161,15 @@ fn main() {
                 cx.notify();
                 return;
             };
-            match install_image_to_disk(&self.source, target, &self.confirmation) {
-                Ok(bytes) => {
+            match install_image_to_disk_verified(&self.source, target, &self.confirmation, |_| {}) {
+                Ok((_, GptOutcome::Skipped(reason))) => {
+                    self.status =
+                        format!("Image verified. Backup partition table not moved: {reason}")
+                }
+                Ok((_, GptOutcome::NotGpt)) => {
+                    self.status = "Install failed: the partition table is missing.".into()
+                }
+                Ok((bytes, GptOutcome::Moved { .. } | GptOutcome::AlreadyAtEnd)) => {
                     self.status = format!("Wrote {bytes} bytes to {}", target.path.display())
                 }
                 Err(err) => self.status = format!("Install failed: {err}"),
