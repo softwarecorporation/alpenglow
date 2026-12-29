@@ -96,7 +96,14 @@ jobs:
       # Starts the GUI under headless cage with software Vulkan (lavapipe) in the emulated
       # userland, then requires a rendered window and the GUI process still running.
       - name: Smoke-run the aarch64 GUI under a headless compositor
-        run: sh scripts/smoke-aarch64-gui.sh run "${GUI_BIN}"
+        run: sh scripts/smoke-aarch64-gui.sh run "${GUI_BIN}" "$RUNNER_TEMP/installer.png"
+      - name: Save the rendered installer window
+        uses: actions/upload-artifact@v4
+        with:
+          name: aarch64-installer-${{ github.sha }}
+          path: ${{ runner.temp }}/installer.png
+          if-no-files-found: error
+          retention-days: 3
 
   rust-kernel-module:
     name: Rust kernel module compile

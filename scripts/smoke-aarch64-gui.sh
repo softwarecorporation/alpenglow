@@ -3,7 +3,7 @@
 # userland. Needs docker with arm64 binfmt/qemu-user; boots no kernel and installs nothing.
 #
 #   smoke-aarch64-gui.sh check <binary>   ELF shape + every shared library resolves
-#   smoke-aarch64-gui.sh run   <binary>   start it under a headless compositor and screenshot
+#   smoke-aarch64-gui.sh run   <binary> [screenshot.png]   start it under a headless compositor and screenshot
 #
 # `check` is deterministic. `run` exercises Wayland connect and Vulkan (lavapipe) start-up
 # under emulation, so it is slow and only informative about GPU initialisation.
@@ -51,7 +51,9 @@ EOS
     printf 'smoke-aarch64-gui: check ok\n'
     ;;
   run)
-    out="$(run_in_alpine "${IMAGE}" sh -eu -s 2>&1 <<'EOS'
+    captures="$(mktemp -d)"
+    trap 'rm -rf "${captures}"' EXIT
+    out="$(run_in_alpine -v "${captures}:/captures" "${IMAGE}" sh -eu -s 2>&1 <<'EOS'
 apk add --no-cache cage grim ${RUNTIME_PKGS} >/dev/null
 export XDG_RUNTIME_DIR=/tmp/xdg
 mkdir -m 700 "${XDG_RUNTIME_DIR}"
@@ -81,6 +83,7 @@ if [ -z "${gui_pid}" ] || ! kill -0 "${gui_pid}" 2>/dev/null; then
   ps || true
   exit 1
 fi
+cp /tmp/shot.png /captures/installer.png
 echo "rendered window captured with the GUI process (pid ${gui_pid}) running"
 EOS
 )" || { printf '%s\n' "${out}"; fail "run smoke failed"; }
@@ -88,6 +91,9 @@ EOS
     case "${out}" in
       *"NoWaylandLib"*|*"panicked"*|*"Failed to open window"*) fail "GUI reported a start-up error" ;;
     esac
+    if [ -n "${3:-}" ]; then
+      cp "${captures}/installer.png" "$3"
+    fi
     printf 'smoke-aarch64-gui: run ok\n'
     ;;
   *) fail "unknown mode: ${MODE}" ;;

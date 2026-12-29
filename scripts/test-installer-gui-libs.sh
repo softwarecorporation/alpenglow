@@ -66,16 +66,25 @@ if [ -n "${BUNDLE}" ]; then
   mkdir -p "${root}/usr/bin"
   cp -a "${BUNDLE}/lib" "${BUNDLE}/lib64" "${root}/"
   cp "${BIN}" "${root}/usr/bin/alpenglow-install-gui"
-  out="$(env -u LD_LIBRARY_PATH chroot "${root}" /lib64/ld-linux-x86-64.so.2 --inhibit-cache --list /usr/bin/alpenglow-install-gui 2>&1)" ||
-    fail "loader could not list dependencies: ${out}"
-  case "${out}" in
-    *"not found"*) fail "unresolved libraries in live-root layout: ${out}" ;;
-  esac
+  list_deps() {
+    env -u LD_LIBRARY_PATH chroot "${root}" /lib64/ld-linux-x86-64.so.2 --inhibit-cache --list "$1" 2>&1
+  }
+  # The Wayland-only wizard needs xkbcommon, but the linker can drop the X11
+  # adapter. Check the adapter's own dependency chain independently.
+  for elf in /usr/bin/alpenglow-install-gui /lib/x86_64-linux-gnu/libxkbcommon-x11.so.0; do
+    out="$(list_deps "${elf}")" || fail "loader could not list ${elf}: ${out}"
+    printf '%s\n' "${out}"
+    case "${out}" in
+      *"not found"*) fail "unresolved libraries in live-root layout: ${out}" ;;
+    esac
+  done
   # And prove the check is meaningful: dropping the xkb libs must make it fail.
-  rm -f "${root}/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0" "${root}/lib/x86_64-linux-gnu/libxcb-xkb.so.1"
-  if out="$(env -u LD_LIBRARY_PATH chroot "${root}" /lib64/ld-linux-x86-64.so.2 --inhibit-cache --list /usr/bin/alpenglow-install-gui 2>&1)"; then
-    case "${out}" in *"not found"*) ;; *) fail "loader check did not detect missing xkb libs" ;; esac
-  fi
+  rm "${root}/lib/x86_64-linux-gnu/libxcb-xkb.so.1"
+  out="$(list_deps /lib/x86_64-linux-gnu/libxkbcommon-x11.so.0)" && fail 'loader accepted missing libxcb-xkb'
+  case "${out}" in *libxcb-xkb.so.1*) ;; *) fail "unexpected X11 loader failure: ${out}" ;; esac
+  rm "${root}/lib/x86_64-linux-gnu/libxkbcommon.so.0"
+  out="$(list_deps /usr/bin/alpenglow-install-gui)" && fail 'loader accepted missing libxkbcommon'
+  case "${out}" in *libxkbcommon.so.0*) ;; *) fail "unexpected GUI loader failure: ${out}" ;; esac
 else
   printf 'test-installer-gui-libs: static checks only (pass the glibc-libs directory to test the loader)\n'
 fi
