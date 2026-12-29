@@ -542,7 +542,20 @@ fn install_image_inner(
     let image_size = if is_block {
         let capacity = output.seek(SeekFrom::End(0))?;
         output.seek(SeekFrom::Start(0))?;
-        let image_size = if compressed {
+        // Only the confirmed GUI install promises a bootable GPT layout.
+        // The generic copy and verification APIs also accept arbitrary raw data.
+        let image_size = if verify && expected_disk.is_some() {
+            let sector_size = gpt::logical_sector_size(&output)?;
+            if compressed {
+                gpt::check_image(
+                    zstd::stream::Decoder::new(&mut input)?,
+                    capacity,
+                    sector_size,
+                )?
+            } else {
+                gpt::check_image(&mut input, capacity, sector_size)?
+            }
+        } else if compressed {
             io::copy(
                 &mut zstd::stream::Decoder::new(&mut input)?,
                 &mut io::sink(),

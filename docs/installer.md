@@ -25,9 +25,10 @@ The look is the repo's near-black mono theme with a slight Dracula accent.
   (partitions, device-mapper/RAID, multi-device filesystems). Any disk with a mounted filesystem
   is blocked, and so is the disk holding the installer image. The check runs again right before
   writing.
-- **The image must fit.** The installer checks the full decompressed size before writing and
-  limits writes to that size. Keep the source file unchanged. The installer does not take a
-  snapshot or authenticate the image.
+- **The image must be complete.** Before writing, the GUI checks the open disk's logical
+  sector size (512 bytes), both GPT checksums and entry tables, partition bounds and the
+  full decompressed size against disk capacity. Keep the source file unchanged. The installer
+  does not take a snapshot or authenticate the image.
 - **The write is verified.** The image is hashed (SHA-256) while it is written, then the disk is
   re-read and compared. The page cache is dropped first (`posix_fadvise(DONTNEED)`, and
   `BLKFLSBUF` on block devices): udev/blkid often keep a device open, and then a naive read-back
@@ -35,7 +36,7 @@ The look is the repo's near-black mono theme with a slight Dracula accent.
   this on a real loop device and fails if the cache drop is removed.
 - **The backup GPT moves to the end of a larger disk** after verification. `gpt.rs` checks the
   primary header and entry checksums and requires space beyond the image for the new backup.
-  It leaves the old backup in place and skips disks with unknown or non-512-byte sectors.
+  It leaves the old backup in place if there is too little extra space to move it safely.
 - **"Done" means on the device**: the writer flushes and `fsync`s.
 
 ## Not in the base installer

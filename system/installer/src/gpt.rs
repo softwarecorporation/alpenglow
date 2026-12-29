@@ -59,6 +59,119 @@ fn read_sector<T: Read + Seek>(dev: &mut T, lba: u64) -> io::Result<[u8; SECTOR 
     Ok(sector)
 }
 
+fn header_size(header: &[u8]) -> Result<usize, &'static str> {
+    if &header[..8] != SIGNATURE {
+        return Err("missing GPT header");
+    }
+    let size = le32(header, 12) as usize;
+    if !(MIN_HEADER..=SECTOR as usize).contains(&size) {
+        return Err("unsupported GPT header size");
+    }
+    if header_crc(&header[..size]) != le32(header, 16) {
+        return Err("the GPT header checksum is wrong");
+    }
+    Ok(size)
+}
+
+fn table_bytes(primary: &[u8]) -> Result<u64, &'static str> {
+    if le64(primary, 24) != 1 {
+        return Err("the primary GPT header is not at LBA 1");
+    }
+    let count = u64::from(le32(primary, 80));
+    let size = u64::from(le32(primary, 84));
+    if !(1..=4096).contains(&count) || !(128..=4096).contains(&size) || !size.is_multiple_of(8) {
+        return Err("unsupported GPT entry layout");
+    }
+    Ok(count * size)
+}
+
+/// Validate both tables and the entire decompressed extent before erasing a disk.
+/// Alpenglow release images have a backup table immediately before the final sector.
+pub(crate) fn check_image(
+    mut image: impl Read,
+    capacity: u64,
+    sector_size: u64,
+) -> io::Result<u64> {
+    let invalid = |reason| io::Error::new(io::ErrorKind::InvalidData, reason);
+    if sector_size != SECTOR {
+        return Err(invalid("the installer requires 512-byte logical sectors"));
+    }
+    let mut primary = [0u8; SECTOR as usize];
+    image.read_exact(&mut primary)?; // protective MBR
+    image.read_exact(&mut primary)?;
+    let size = header_size(&primary).map_err(invalid)?;
+    let bytes = table_bytes(&primary).map_err(invalid)?;
+    let sectors = bytes.div_ceil(SECTOR);
+    let entries_lba = le64(&primary, 72);
+    let first = le64(&primary, 40);
+    let last = le64(&primary, 48);
+    let alternate = le64(&primary, 32);
+    if alternate >= capacity / SECTOR {
+        return Err(invalid("the entire GPT image must fit on the disk"));
+    }
+    if entries_lba < 2
+        || entries_lba > first.saturating_sub(sectors)
+        || first > last
+        || last >= alternate.saturating_sub(sectors)
+    {
+        return Err(invalid("invalid GPT table or usable sector range"));
+    }
+    // All LBAs are now bounded by the open device's capacity. Stream past
+    // payload bytes without buffering the image or trusting a zstd size hint.
+    let skip = |reader: &mut dyn Read, len| -> io::Result<()> {
+        if io::copy(&mut reader.take(len), &mut io::sink())? != len {
+            return Err(invalid("the GPT image is truncated"));
+        }
+        Ok(())
+    };
+    skip(&mut image, (entries_lba - 2) * SECTOR)?;
+    let mut entries = vec![0u8; bytes as usize];
+    image.read_exact(&mut entries)?;
+    if crc32fast::hash(&entries) != le32(&primary, 88) {
+        return Err(invalid("the GPT entries checksum is wrong"));
+    }
+    let mut partitions = Vec::new();
+    for entry in entries.chunks_exact(le32(&primary, 84) as usize) {
+        if entry[..16].iter().all(|&byte| byte == 0) {
+            continue;
+        }
+        let start = le64(entry, 32);
+        let end = le64(entry, 40);
+        if start < first || start > end || end > last {
+            return Err(invalid(
+                "a partition lies outside the image's usable sectors",
+            ));
+        }
+        partitions.push((start, end));
+    }
+    partitions.sort_unstable();
+    if partitions.is_empty() || partitions.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+        return Err(invalid(
+            "the GPT has no partitions or overlapping partitions",
+        ));
+    }
+    let backup_lba = alternate - sectors;
+    skip(&mut image, (backup_lba - entries_lba) * SECTOR - bytes)?;
+    image.read_exact(&mut entries)?;
+    if crc32fast::hash(&entries) != le32(&primary, 88) {
+        return Err(invalid("the backup GPT entries checksum is wrong"));
+    }
+    skip(&mut image, sectors * SECTOR - bytes)?;
+    let mut backup = [0u8; SECTOR as usize];
+    image.read_exact(&mut backup)?;
+    if header_size(&backup).map_err(invalid)? != size
+        || le64(&backup, 24) != alternate
+        || le64(&backup, 32) != 1
+        || le64(&backup, 72) != backup_lba
+        || backup[40..72] != primary[40..72]
+        || backup[80..92] != primary[80..92]
+        || image.read(&mut [0])? != 0
+    {
+        return Err(invalid("the backup GPT does not match the image"));
+    }
+    Ok((alternate + 1) * SECTOR)
+}
+
 /// Does the work on any seekable device of `disk_len` bytes. `image_len` is how many bytes the
 /// image occupies; the new backup must start beyond it.
 fn relocate_in<T: Read + Write + Seek>(
@@ -76,29 +189,17 @@ fn relocate_in<T: Read + Write + Seek>(
     if &primary[0..8] != SIGNATURE {
         return Ok(GptOutcome::NotGpt);
     }
-    let header_size = le32(&primary, 12) as usize;
-    if !(MIN_HEADER..=SECTOR as usize).contains(&header_size) {
-        return skipped("unsupported GPT header size");
-    }
-    if header_crc(&primary[..header_size]) != le32(&primary, 16) {
-        return skipped("the GPT header checksum is wrong");
-    }
-    if le64(&primary, 24) != 1 {
-        return skipped("the primary GPT header is not at LBA 1");
-    }
+    let header_size = match header_size(&primary) {
+        Ok(size) => size,
+        Err(reason) => return skipped(reason),
+    };
+    let entries_len = match table_bytes(&primary) {
+        Ok(bytes) => bytes,
+        Err(reason) => return skipped(reason),
+    };
     let alternate = le64(&primary, 32);
     let entries_lba = le64(&primary, 72);
-    let count = le32(&primary, 80) as u64;
     let entry_size = le32(&primary, 84) as u64;
-    if count == 0
-        || count > 4096
-        || entry_size < 128
-        || !entry_size.is_multiple_of(8)
-        || entry_size > 4096
-    {
-        return skipped("unsupported GPT entry layout");
-    }
-    let entries_len = count * entry_size;
     let entries_sectors = entries_len.div_ceil(SECTOR);
     // Never read stale sectors past the verified image or multiply an unchecked LBA.
     if entries_lba < 2 || entries_lba > (image_len / SECTOR).saturating_sub(entries_sectors) {
@@ -175,23 +276,31 @@ fn relocate_in<T: Read + Write + Seek>(
     })
 }
 
-/// Moves the backup GPT on the still-open, verified target to the end of the disk, then syncs.
-pub(crate) fn relocate_backup_gpt(file: &mut File, image_len: u64) -> io::Result<GptOutcome> {
+pub(crate) fn logical_sector_size(file: &File) -> io::Result<u64> {
     // Logical sector size is 512 for regular files. Never assume that for a block device.
+    if !crate::is_block_device(&file.metadata()?) {
+        return Ok(SECTOR);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(io::Error::other("block device safety requires Linux"))
+    }
     #[cfg(target_os = "linux")]
-    if crate::is_block_device(&file.metadata()?) {
+    {
         use std::os::fd::AsRawFd;
         const BLKSSZGET: u32 = 0x1268;
         let mut size: libc::c_int = 0;
         // SAFETY: BLKSSZGET writes one int to the provided pointer on this open descriptor.
         let result = unsafe { libc::ioctl(file.as_raw_fd(), BLKSSZGET as _, &mut size) };
         if result != 0 || size <= 0 {
-            return skipped("could not determine the disk sector size");
+            return Err(io::Error::other("could not determine the disk sector size"));
         }
-        if size as u64 != SECTOR {
-            return skipped(&format!("the disk has {size}-byte sectors"));
-        }
+        Ok(size as u64)
     }
+}
+
+/// Moves the backup GPT on the still-open, verified target to the end of the disk, then syncs.
+pub(crate) fn relocate_backup_gpt(file: &mut File, image_len: u64) -> io::Result<GptOutcome> {
     let disk_len = file.seek(SeekFrom::End(0))?;
     let outcome = relocate_in(file, disk_len, image_len)?;
     file.sync_all()?;
@@ -294,6 +403,61 @@ mod tests {
         let mut disk = image.to_vec();
         disk.resize((sectors * SECTOR) as usize, 0);
         disk
+    }
+
+    #[test]
+    fn preflight_requires_a_complete_raw_or_compressed_image_that_fits() {
+        let image = build_gpt(8192);
+        let len = image.len() as u64;
+        assert_eq!(check_image(&image[..], len, SECTOR).unwrap(), len);
+        assert!(check_image(&image[..], len - 1, SECTOR).is_err());
+        assert!(check_image(&image[..], len, 4096).is_err());
+        for data in [
+            &image[..],
+            &image[..image.len() / 2],
+            &image[..image.len() - 1],
+        ] {
+            let compressed = zstd::stream::encode_all(data, 1).unwrap();
+            let reader = zstd::stream::Decoder::new(&compressed[..]).unwrap();
+            if data.len() == image.len() {
+                assert_eq!(check_image(reader, len * 2, SECTOR).unwrap(), len);
+            } else {
+                assert!(check_image(reader, len * 2, SECTOR).is_err());
+                assert!(check_image(data, len * 2, SECTOR).is_err());
+            }
+        }
+        assert!(check_image(image.as_slice().chain(&[1][..]), len * 2, SECTOR).is_err());
+    }
+
+    #[test]
+    fn preflight_checks_both_headers_and_both_entry_tables() {
+        let mut image = build_gpt(8192);
+        for lba in [1, 2, 8191 - ENTRY_SECTORS, 8191] {
+            let offset = (lba * SECTOR + 40) as usize;
+            image[offset] ^= 1;
+            let err = check_image(&image[..], image.len() as u64, SECTOR).unwrap_err();
+            assert!(err.to_string().contains("checksum"), "LBA {lba}: {err}");
+            image[offset] ^= 1;
+        }
+    }
+
+    #[test]
+    fn preflight_rejects_invalid_partitions_even_with_valid_checksums() {
+        for (start, end) in [(33, 4095), (4095, 4094), (2048, 4096), (2048, 8191)] {
+            let mut image = build_gpt(8192);
+            for (header_lba, entries_lba) in [(1, 2), (8191, 8191 - ENTRY_SECTORS)] {
+                let entries = &mut image[(entries_lba * SECTOR) as usize..][..16384];
+                put64(entries, 32, start);
+                put64(entries, 40, end);
+                let entries_crc = crc32fast::hash(entries);
+                let header = &mut image[(header_lba * SECTOR) as usize..][..MIN_HEADER];
+                put32(header, 88, entries_crc);
+                let crc = header_crc(header);
+                put32(header, 16, crc);
+            }
+            assert_valid_gpt(&image);
+            assert!(check_image(&image[..], image.len() as u64, SECTOR).is_err());
+        }
     }
 
     #[test]

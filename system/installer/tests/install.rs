@@ -55,6 +55,16 @@ fn confirmed_disk_identity_is_checked_before_writing() {
 
     fs::remove_file(&alias).unwrap();
     symlink(&first, &alias).unwrap();
+    let error = install_image_to_disk_verified(&source, &identity, "chosen-disk", |_| {
+        panic!("a truncated image must not start a write")
+    })
+    .unwrap_err();
+    assert!(
+        matches!(error, InstallError::Io(ref err) if err.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
+    assert_eq!(read_prefix(&first), first_before);
+
+    // The unverified copy API still accepts raw data without a partition table.
     assert_eq!(
         install_image_to_disk(&source, &identity, "chosen-disk").unwrap(),
         15
