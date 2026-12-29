@@ -73,7 +73,7 @@ fn verification_notices_corruption_on_the_device_behind_the_page_cache() {
 #[ignore = "requires sgdisk, root and a disposable Linux loop device"]
 fn confirmed_install_moves_the_verified_backup_to_the_end_of_the_disk() {
     use alpenglow_installer::{
-        gpt::GptOutcome, inspect_install_disk, install_image_to_disk_verified,
+        gpt::GptOutcome, inspect_install_disk, install_image_to_disk_verified, InstallPhase,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -85,10 +85,10 @@ fn confirmed_install_moves_the_verified_backup_to_the_end_of_the_disk() {
         .status()
         .unwrap()
         .success());
-    let source = dir.path().join("release.img.zst");
+    let compressed = dir.path().join("release.img.zst");
     fs::write(
-        &source,
-        zstd::stream::encode_all(File::open(image).unwrap(), 1).unwrap(),
+        &compressed,
+        zstd::stream::encode_all(File::open(&image).unwrap(), 1).unwrap(),
     )
     .unwrap();
     let backing = dir.path().join("target.img");
@@ -96,17 +96,46 @@ fn confirmed_install_moves_the_verified_backup_to_the_end_of_the_disk() {
     let device = LoopDevice::attach(&backing).expect("could not set up a disposable loop device");
     let disk = inspect_install_disk(&device.0).unwrap();
     let name = device.0.file_name().unwrap().to_str().unwrap();
-    let installed = install_image_to_disk_verified(&source, &disk, name, |_| {}).unwrap();
-    assert_eq!(
-        installed,
-        (
-            8 << 20,
-            GptOutcome::Moved {
-                from_lba: 16383,
-                to_lba: 32767
+
+    // Corrupt sector zero alone. Neither the GPT headers nor their CRCs cover it.
+    let before = fs::read(&device.0).unwrap();
+    let mut mbr = [0; 512];
+    File::open(&image).unwrap().read_exact(&mut mbr).unwrap();
+    let mut editor = OpenOptions::new().write(true).open(&image).unwrap();
+    editor.write_all(&[0; 512]).unwrap();
+    let error = install_image_to_disk_verified(&image, &disk, name, |_| {
+        panic!("an invalid MBR must not start a write")
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("protective MBR"), "{error}");
+    assert_eq!(fs::read(&device.0).unwrap(), before);
+    editor.rewind().unwrap();
+    editor.write_all(&mbr).unwrap();
+
+    for (source, offset) in [(&image, 512), (&compressed, 0)] {
+        // Change the same inode without changing its length just after preflight.
+        let mut changed = false;
+        let installed = install_image_to_disk_verified(source, &disk, name, |progress| {
+            if progress.phase == InstallPhase::Writing && progress.written == 0 {
+                let mut editor = OpenOptions::new().write(true).open(source).unwrap();
+                editor.seek(SeekFrom::Start(offset)).unwrap();
+                editor.write_all(&[0; 8]).unwrap();
+                changed = true;
             }
-        )
-    );
+        })
+        .unwrap();
+        assert!(changed);
+        assert_eq!(
+            installed,
+            (
+                8 << 20,
+                GptOutcome::Moved {
+                    from_lba: 16383,
+                    to_lba: 32767
+                }
+            )
+        );
+    }
     let check = Command::new("sgdisk")
         .arg("-v")
         .arg(&device.0)

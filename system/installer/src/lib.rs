@@ -460,7 +460,7 @@ pub fn install_image_maybe_compressed(
 fn install_image_inner(
     source: &Path,
     target: InstallTarget<'_>,
-    compressed: bool,
+    mut compressed: bool,
     verify: bool,
     mut on_progress: impl FnMut(InstallProgress),
 ) -> Result<(u64, File), InstallError> {
@@ -554,15 +554,36 @@ fn install_image_inner(
         // The generic copy and verification APIs also accept arbitrary raw data.
         let image_size = if verify && expected_disk.is_some() {
             let sector_size = gpt::logical_sector_size(&output)?;
+            // An open source descriptor still permits in-place edits. Validate and write
+            // the same anonymous snapshot. Keep it compressed on the live system's tmpfs.
+            let mut snapshot = tempfile::tempfile()?;
+            let mut original = Read::by_ref(&mut input).take(source_metadata.len());
             if compressed {
-                gpt::check_image(
-                    zstd::stream::Decoder::new(&mut input)?,
-                    capacity,
-                    sector_size,
-                )?
+                io::copy(&mut original, &mut snapshot)?;
             } else {
-                gpt::check_image(&mut input, capacity, sector_size)?
+                if source_metadata.len() > capacity {
+                    return Err(InstallError::InvalidTarget(
+                        "the image exceeds the disk size".into(),
+                    ));
+                }
+                zstd::stream::copy_encode(&mut original, &mut snapshot, 1)?;
+                compressed = true;
             }
+            if original.limit() != 0
+                || input.read(&mut [0])? != 0
+                || input.metadata()?.modified()? != source_metadata.modified()?
+            {
+                return Err(InstallError::Io(io::Error::other(
+                    "source image changed during preflight",
+                )));
+            }
+            snapshot.rewind()?;
+            input = snapshot;
+            gpt::check_image(
+                zstd::stream::Decoder::new(&mut input)?,
+                capacity,
+                sector_size,
+            )?
         } else if compressed {
             io::copy(
                 &mut zstd::stream::Decoder::new(&mut input)?,
