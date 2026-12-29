@@ -4,12 +4,29 @@
 set -eu
 
 ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
-if [ -n "${ALPENGLOW_EDITION:-}" ]; then
+ARCH="${KERNEL_ARCH:-${ALPENGLOW_ARCH:-x86_64}}"
+if [ -n "${ALPENGLOW_EDITION:-}" ] || [ "${ARCH}" = aarch64 ] || [ "${ARCH}" = arm64 ]; then
   # shellcheck source=scripts/edition-resolve.sh
   . "${ROOT_DIR}/scripts/edition-resolve.sh"
 fi
 BACKEND_DIR="${ROOT_DIR}/system/backends/appliance"
-OUT_DIR="${ROOT_DIR}/build/native"
+case "${ARCH}" in
+  x86_64|amd64)
+    ARCH=x86_64
+    DOCKER_PLATFORM=linux/amd64
+    ELF_MACHINE=x86-64
+    OUT_DIR="${ROOT_DIR}/build/native"
+    ;;
+  aarch64|arm64)
+    ARCH=aarch64
+    DOCKER_PLATFORM=linux/arm64
+    ELF_MACHINE=aarch64
+    # Keep the host's native cache and the desktop/cross-build artifacts out
+    # of the appliance. In particular, never reuse a different SKU's kernel.
+    OUT_DIR="${ROOT_DIR}/build/cross/aarch64/${ALPENGLOW_SKU}"
+    ;;
+  *) echo "unsupported native architecture: ${ARCH}" >&2; exit 1 ;;
+esac
 ROOTFS_DIR="${OUT_DIR}/rootfs"
 KERNEL_IMAGE="${OUT_DIR}/vmlinuz"
 TOYBOX_VERSION="0.8.11"
@@ -18,13 +35,14 @@ DINIT_SHA256="ce05089ce3590ee54bce5352fa10b3748dd3e2fb5fb164c024b863a5a7d12590"
 KERNEL_VERSION="${KERNEL_VERSION:-7.4}"
 KERNEL_7="${KERNEL_7:-1}"
 KERNEL_CONFIG="${KERNEL_CONFIG:-alpenglow-qemu-minimal}"
-ARCH="${KERNEL_ARCH:-x86_64}"
 BOOT_MODE="${BOOT_MODE:-diskless}"
-ALPENGLOW_MODULE="${ROOT_DIR}/build/native/alpenglow_core.ko"
+ALPENGLOW_MODULE="${OUT_DIR}/alpenglow_core.ko"
 BUILD_PROFILE="${BUILD_PROFILE:-standard}"
 BUILD_ONLY="${BUILD_ONLY:-0}"
 if [ "${INITRAMFS:-}" = "" ]; then
-  if [ "${BUILD_PROFILE}" = "desktop" ]; then
+  if [ "${ARCH}" = aarch64 ]; then
+    INITRAMFS="${OUT_DIR}/initramfs.cpio.gz"
+  elif [ "${BUILD_PROFILE}" = "desktop" ]; then
     INITRAMFS="${OUT_DIR}/initramfs.cpio.zst"
   elif command -v lz4 >/dev/null 2>&1; then
     INITRAMFS="${OUT_DIR}/initramfs.cpio.lz4"
@@ -37,7 +55,7 @@ QEMU_MACHINE="${QEMU_MACHINE:-q35}"
 QEMU_CPU="${QEMU_CPU:-}"
 # Auto-detect acceleration: prefer KVM, then HVF (macOS), fall back TCG
 ACCEL="${ACCEL:-}"
-if [ -z "$ACCEL" ]; then
+if [ -z "$ACCEL" ] && [ "${ARCH}" = x86_64 ]; then
   if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
     ACCEL=kvm
   elif timeout 2 qemu-system-x86_64 -machine ${QEMU_MACHINE},accel=hvf -M none </dev/null >/dev/null 2>&1; then
@@ -53,7 +71,7 @@ ALPENGLOW_DESKTOP_FULL="${ALPENGLOW_DESKTOP_FULL:-1}"
 FAST="${FAST:-0}"
 if [ "${FAST}" = "1" ]; then
   # SeaBIOS is faster than OVMF in this QEMU config; keep EFI off for speed.
-  EFI=0
+  [ "${ARCH}" != x86_64 ] || EFI=0
   KERNEL_FASTINIT=1
   BUILD_PROFILE=minimal
   GRAPHICAL=0
@@ -65,6 +83,10 @@ for arg in "$@"; do
     --graphical) GRAPHICAL=1 ;;
   esac
 done
+if [ "${ARCH}" = aarch64 ] && [ "${GRAPHICAL}" = 1 ]; then
+  echo 'use scripts/build-aarch64-desktop.sh for the ARM desktop' >&2
+  exit 1
+fi
 if [ "${GRAPHICAL}" = "1" ] && [ "${MEMORY_MB}" = "2048" ]; then
   MEMORY_MB=4096
 fi
@@ -92,7 +114,11 @@ mkdir -p "${OUT_DIR}" "${ROOTFS_DIR}"
 echo "=== Alpenglow native boot ==="
 echo "  init:    dinit v${DINIT_VERSION}"
 echo "  shell:   busybox ash (static)"
-echo "  kernel:  $(if [ "${KERNEL_BUILD:-0}" = "1" ]; then echo "custom (${KERNEL_CONFIG})"; else echo "pre-built"; fi)"
+if [ "${ARCH}" = aarch64 ]; then
+  echo "  kernel:  aarch64 (${KERNEL_PROFILE})"
+else
+  echo "  kernel:  $(if [ "${KERNEL_BUILD:-0}" = "1" ]; then echo "custom (${KERNEL_CONFIG})"; else echo "pre-built"; fi)"
+fi
 echo "  arch:    ${ARCH}"
 echo "  efi:     ${EFI}"
 echo "  profile: ${BUILD_PROFILE}"
@@ -101,7 +127,7 @@ echo ""
 build_toybox() {
   require_cmd docker
   echo "→ Building toybox ${TOYBOX_VERSION}..."
-  docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
+  docker run --rm --platform "${DOCKER_PLATFORM}" -v "${OUT_DIR}:/out" alpine:3.21 sh -ec '
     apk add --no-cache make gcc musl-dev curl tar xz bash linux-headers >/dev/null
     curl -fsSL https://github.com/landley/toybox/archive/refs/tags/'"${TOYBOX_VERSION}"'.tar.gz -o /tmp/toybox.tar.gz
     tar -xzf /tmp/toybox.tar.gz -C /tmp
@@ -121,12 +147,12 @@ build_toybox() {
 build_state_tools() {
   require_cmd docker
   echo "→ Installing native shell and block identification tools..."
-  docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -ec '
+  docker run --rm --platform "${DOCKER_PLATFORM}" -e "ARCH=${ARCH}" -v "${OUT_DIR}:/out" alpine:3.21 sh -ec '
     apk add --no-cache busybox-static blkid >/dev/null
     mkdir -p /out/state-tools/lib
     cp /bin/busybox.static /out/state-tools/busybox
     cp /sbin/blkid /out/state-tools/blkid
-    cp -L /lib/ld-musl-x86_64.so.1 /out/state-tools/lib/
+    cp -L "/lib/ld-musl-${ARCH}.so.1" /out/state-tools/lib/
     for lib in libblkid.so.1 libeconf.so.0; do
       path=$(find /lib /usr/lib -name "$lib" -print -quit)
       test -n "$path"
@@ -139,25 +165,30 @@ build_state_tools() {
 build_dinit() {
   require_cmd docker
   echo "→ Building dinit ${DINIT_VERSION}..."
-  docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
-    apk add --no-cache g++ make curl tar xz musl-dev bash >/dev/null
+  docker run --rm --platform "${DOCKER_PLATFORM}" -v "${OUT_DIR}:/out" alpine:3.21 sh -ec '
+    apk add --no-cache g++ make m4 curl tar xz musl-dev bash >/dev/null
     curl -fsSL https://github.com/davmac314/dinit/releases/download/v'"${DINIT_VERSION}"'/dinit-'"${DINIT_VERSION}"'.tar.xz -o /tmp/dinit.tar.xz
     echo "'"${DINIT_SHA256}"'  /tmp/dinit.tar.xz" | sha256sum -c - || exit 1
     tar -xf /tmp/dinit.tar.xz -C /tmp
     cd /tmp/dinit-'"${DINIT_VERSION}"'
-    ./configure --static >/dev/null 2>&1
-    make -j$(nproc) CXXFLAGS="-static" LDFLAGS="-static" >/dev/null 2>&1
-    make install DESTDIR=/out/dinit-install >/dev/null 2>&1
+    ./configure --static >/dev/null
+    make -j$(nproc) CXXFLAGS="-static" LDFLAGS="-static" >/dev/null
+    make install DESTDIR=/out/dinit-install >/dev/null
     cp /out/dinit-install/sbin/dinit /out/dinit
   ' 2>&1
   echo "  dinit: ${OUT_DIR}/dinit"
 }
 
 [ -f "${OUT_DIR}/toybox" ] || build_toybox
-[ -f "${OUT_DIR}/state-tools/busybox" ] && [ -f "${OUT_DIR}/state-tools/blkid" ] && [ -f "${OUT_DIR}/state-tools/lib/ld-musl-x86_64.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libblkid.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libeconf.so.0" ] || build_state_tools
+[ -f "${OUT_DIR}/state-tools/busybox" ] && [ -f "${OUT_DIR}/state-tools/blkid" ] && [ -f "${OUT_DIR}/state-tools/lib/ld-musl-${ARCH}.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libblkid.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libeconf.so.0" ] || build_state_tools
 [ -f "${OUT_DIR}/dinit" ] || build_dinit
 . "${ROOT_DIR}/scripts/lib/toybox-safety.sh"
-check_toybox_safety "${OUT_DIR}/toybox"
+# The host may be macOS. Inspect the target binary once, then reuse the exact
+# applet list for both the safety gate and service selection.
+TOYBOX_APPLETS="$(docker run --rm --network none --platform "${DOCKER_PLATFORM}" \
+  -v "${OUT_DIR}:/out:ro" alpine:3.21 /out/toybox)"
+check_toybox_applets "${OUT_DIR}/toybox" "${TOYBOX_APPLETS}"
+toybox_has() { printf '%s\n' "${TOYBOX_APPLETS}" | tr '[:space:]' '\n' | grep -Fxq -- "$1"; }
 
 # Zig init (replaces /bin/toybox sh /init)
 if [ -z "${ZIG:-}" ]; then
@@ -175,24 +206,32 @@ if [ "${ZIG_INIT:-0}" = "1" ]; then
   echo "→ Building Zig init..."
   rm -f "${OUT_DIR}/alpenglow-init"
   if ! "${ZIG}" build-exe "${ROOT_DIR}/system/init/init.zig" \
-    -target x86_64-linux-musl -O ReleaseSmall -fstrip \
+    -target "${ARCH}-linux-musl" -O ReleaseSmall -fstrip \
     -femit-bin="${OUT_DIR}/alpenglow-init"; then
     echo "ERROR: failed to build requested Zig init" >&2
     exit 1
   fi
   [ -f "${OUT_DIR}/alpenglow-init" ] || { echo "ERROR: Zig compiler produced no init" >&2; exit 1; }
-  file "${OUT_DIR}/alpenglow-init" | grep -q x86-64 || { echo "ERROR: init not x86_64" >&2; exit 1; }
+  file -b "${OUT_DIR}/alpenglow-init" | grep -q "^ELF 64-bit LSB .*${ELF_MACHINE}" || { echo "ERROR: init not ${ARCH}" >&2; exit 1; }
   echo "  init: ${OUT_DIR}/alpenglow-init"
 fi
 if [ "${FAST}" != "1" ] && command -v "${ZIG}" >/dev/null 2>&1; then
   if [ ! -f "${OUT_DIR}/alpenglow-ctl/bin/alpenglow-ctl" ]; then
     echo "→ Building alpenglow-ctl..."
-    (cd "${ROOT_DIR}/system/alpenglow-ctl" && "${ZIG}" build -Drelease=true -Dtarget=x86_64-linux-musl --prefix "${OUT_DIR}/alpenglow-ctl")
+    (cd "${ROOT_DIR}/system/alpenglow-ctl" && "${ZIG}" build -Drelease=true "-Dtarget=${ARCH}-linux-musl" --prefix "${OUT_DIR}/alpenglow-ctl")
   fi
 fi
 
 # Kernel
-if [ "${FAST}" = "1" ] && [ "${ARCH}" = "x86_64" ]; then
+if [ "${ARCH}" = aarch64 ]; then
+  . "${ROOT_DIR}/scripts/lib/arm64-kernel-image.sh"
+  # The ARM builder caches Image.gz. Limine and the architecture gate need
+  # the uncompressed Image, so never overwrite the builder's cached input.
+  mkdir -p "${OUT_DIR}/kernel"
+  [ "${KERNEL_BUILD:-0}" != 1 ] || rm -f "${OUT_DIR}/kernel/vmlinuz"
+  sh "${BACKEND_DIR}/scripts/build-kernel-aarch64.sh" "${OUT_DIR}/kernel" "${ROOT_DIR}"
+  arm64_kernel_image_unpack_gzip "${OUT_DIR}/kernel/vmlinuz" "${KERNEL_IMAGE}"
+elif [ "${FAST}" = "1" ] && [ "${ARCH}" = "x86_64" ]; then
   # FAST path: build a tiny kernel with embedded initramfs after initramfs is ready.
   : # placeholder; build happens after initramfs
 elif [ "${KERNEL_BUILD:-0}" = "1" ] || [ ! -f "${KERNEL_IMAGE}" ]; then
@@ -308,7 +347,7 @@ BUILD_SERVICES="${BUILD_SERVICES:-0}"
 if [ "${BUILD_SERVICES}" = "1" ]; then
   echo "→ Building userspace services..."
   # iwd — modern WiFi daemon (static musl)
-  docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
+  docker run --rm --platform "${DOCKER_PLATFORM}" -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
     set -e
     apk add --no-cache gcc musl-dev make curl tar xz linux-headers pkgconf >/dev/null 2>&1
     IWD_VERSION="2.18"
@@ -328,7 +367,7 @@ if [ "${BUILD_SERVICES}" = "1" ]; then
   fi
 
   # greetd — login greeter (Rust, static musl)
-  docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" -v "${ROOT_DIR}/..:/host" alpine:3.21 sh -c '
+  docker run --rm --platform "${DOCKER_PLATFORM}" -e "ARCH=${ARCH}" -v "${OUT_DIR}:/out" -v "${ROOT_DIR}/..:/host" alpine:3.21 sh -c '
     set -e
     apk add --no-cache curl tar xz gcc musl-dev rust cargo >/dev/null 2>&1
     GRETD_VERSION="0.10.3"
@@ -337,9 +376,9 @@ if [ "${BUILD_SERVICES}" = "1" ]; then
     tar -xf greetd.tar.gz
     cd "greetd-v${GRETD_VERSION}"
     RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes" \
-    cargo build --release --target x86_64-unknown-linux-musl
+    cargo build --release --target "${ARCH}-unknown-linux-musl"
     mkdir -p /out/greetd/usr/bin
-    cp target/x86_64-unknown-linux-musl/release/greetd /out/greetd/usr/bin/
+    cp "target/${ARCH}-unknown-linux-musl/release/greetd" /out/greetd/usr/bin/
   ' 2>&1
   if [ -f "${OUT_DIR}/greetd/usr/bin/greetd" ]; then
     echo "  greetd: ${OUT_DIR}/greetd/usr/bin/greetd"
@@ -355,7 +394,7 @@ world_has() { [ "${FAST}" != "1" ] && [ -n "${WORLD_PATH}" ] && grep -qx "$1" "$
 
 if [ "${BUILD_SERVICES}" = "1" ] || world_has dropbear; then
   # dropbear — SSH server (static musl)
-  docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
+  docker run --rm --platform "${DOCKER_PLATFORM}" -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
     set -e
     apk add --no-cache gcc musl-dev make curl tar xz linux-headers >/dev/null 2>&1
     DROPBEAR_VERSION="2024.85"
@@ -384,7 +423,7 @@ fi
 
 if [ "${BUILD_SERVICES}" = "1" ] || world_has chrony; then
   # chrony — NTP daemon (static musl)
-  docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
+  docker run --rm --platform "${DOCKER_PLATFORM}" -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
     set -e
     apk add --no-cache gcc musl-dev make curl tar xz libcap-dev libcap-static >/dev/null 2>&1
     CHRONY_VERSION="4.5"
@@ -407,7 +446,7 @@ fi
 
 if [ "${BUILD_SERVICES}" = "1" ] || world_has dnsmasq; then
   # dnsmasq — local DNS caching resolver (static musl)
-  docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
+  docker run --rm --platform "${DOCKER_PLATFORM}" -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
     set -e
     apk add --no-cache gcc musl-dev make curl tar xz linux-headers >/dev/null 2>&1
     DNSMASQ_VERSION="2.90"
@@ -426,8 +465,9 @@ fi
 if world_has sdhcp; then
   # sdhcp — DHCP client for images without udhcpc (static musl). Full log kept;
   # dev boots go on without it, release images fail check-release-rootfs.sh.
+  mkdir -p "${OUT_DIR}/sdhcp/usr/sbin"
   rm -f "${OUT_DIR}/sdhcp/usr/sbin/sdhcp"
-  if ! docker run --rm --platform linux/amd64 -v "${OUT_DIR}:/out" \
+  if ! docker run --rm --platform "${DOCKER_PLATFORM}" -v "${OUT_DIR}:/out" \
     -v "${ROOT_DIR}/scripts/lib/sdhcp-option51.patch:/sdhcp-option51.patch:ro" alpine:3.21 sh -c '
     set -e
     apk add --no-cache gcc musl-dev make curl tar patch >/dev/null 2>&1
@@ -483,12 +523,10 @@ for applet in sh ls cat cp mv rm mkdir rmdir ln mount umount ps kill sleep echo 
 done
 cp "${OUT_DIR}/state-tools/busybox" "${ROOTFS_DIR}/bin/busybox"
 ln -sf /bin/busybox "${ROOTFS_DIR}/bin/sh"
-"${ROOTFS_DIR}/bin/busybox" --list | grep -qx passwd || { echo "BusyBox passwd is required for console provisioning" >&2; exit 1; }
 ln -sf /bin/busybox "${ROOTFS_DIR}/bin/passwd"
 cp "${OUT_DIR}/state-tools/blkid" "${ROOTFS_DIR}/sbin/blkid"
 mkdir -p "${ROOTFS_DIR}/lib"
 cp "${OUT_DIR}/state-tools/lib/"* "${ROOTFS_DIR}/lib/"
-toybox_has() { "${OUT_DIR}/toybox" "$1" --help >/dev/null 2>&1; }
 ln -sf /bin/toybox "${ROOTFS_DIR}/sbin/init"
 ln -sf /bin/toybox "${ROOTFS_DIR}/sbin/getty"
 ln -sf /bin/toybox "${ROOTFS_DIR}/sbin/modprobe"
@@ -497,7 +535,7 @@ ln -sf /bin/toybox "${ROOTFS_DIR}/sbin/reboot"
 
 # Vro editor (replaces toybox vi)
 VRO_SRC="${ROOT_DIR}/system/backends/appliance/vro/vro"
-if [ "${FAST}" != "1" ] && [ -f "${VRO_SRC}" ]; then
+if [ "${ARCH}" = x86_64 ] && [ "${FAST}" != "1" ] && [ -f "${VRO_SRC}" ]; then
   cp "${VRO_SRC}" "${ROOTFS_DIR}/usr/local/bin/vro"
   chmod 755 "${ROOTFS_DIR}/usr/local/bin/vro"
   ln -sf /usr/local/bin/vro "${ROOTFS_DIR}/usr/local/bin/vi" 2>/dev/null || true
@@ -635,18 +673,24 @@ GWRAP
   fi
   chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglowed-run.sh"
   chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglow-greeter-run.sh"
-else
+elif [ "${BUILD_PROFILE}" != minimal ]; then
+  target_alpenglowed() {
+    [ -x "$1" ] && file -Lb "$1" | grep -q "^ELF 64-bit LSB .*${ELF_MACHINE}"
+  }
   ALPENGLOWED_BIN="${ALPENGLOWED_BIN:-}"
   if [ -z "${ALPENGLOWED_BIN}" ]; then
     for candidate in \
-      "${ROOT_DIR}/../alpenglowed/target/x86_64-unknown-linux-musl/release/alpenglowed" \
+      "${ROOT_DIR}/../alpenglowed/target/${ARCH}-unknown-linux-musl/release/alpenglowed" \
       "${ROOT_DIR}/../alpenglowed/target/release/alpenglowed" \
       "${ROOT_DIR}/../alpenglowed/target/debug/alpenglowed"
     do
-      [ -x "${candidate}" ] && { ALPENGLOWED_BIN="${candidate}"; break; }
+      target_alpenglowed "${candidate}" && { ALPENGLOWED_BIN="${candidate}"; break; }
     done
+  elif ! target_alpenglowed "${ALPENGLOWED_BIN}"; then
+    echo "ERROR: ALPENGLOWED_BIN must be an executable ${ARCH} ELF: ${ALPENGLOWED_BIN}" >&2
+    exit 1
   fi
-  if [ "${BUILD_PROFILE}" != "minimal" ] && [ -n "${ALPENGLOWED_BIN}" ] && [ -x "${ALPENGLOWED_BIN}" ]; then
+  if [ -n "${ALPENGLOWED_BIN}" ]; then
     mkdir -p "${ROOTFS_DIR}/usr/bin"
     cp "${ALPENGLOWED_BIN}" "${ROOTFS_DIR}/usr/bin/alpenglowed"
     chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglowed"
@@ -687,12 +731,12 @@ fi
 
 # Oil (native package manager): every edition but fast. Built here and
 # installed into the rootfs by assemble_rootfs_config.
-OIL_BIN="${ROOT_DIR}/build/native/oil"
+OIL_BIN="${OUT_DIR}/oil"
 OIL_SRC="${ROOT_DIR}/system/oil"
 if [ "${FAST}" != "1" ]; then
   echo "→ Building Oil (native package manager)..."
   # Oil is a workspace member, so the whole tree is mounted (read-only).
-  docker run --rm --platform linux/amd64 -v "${ROOT_DIR}:/src:ro" -v "${OUT_DIR}:/out" alpine:3.23 sh -c '
+  docker run --rm --platform "${DOCKER_PLATFORM}" -v "${ROOT_DIR}:/src:ro" -v "${OUT_DIR}:/out" alpine:3.23 sh -c '
     set -e
     apk add --no-cache rust cargo make gcc musl-dev >/dev/null
     cargo build --locked --release -p oil --no-default-features --features wax --manifest-path /src/Cargo.toml --target-dir /out/oil-target
@@ -708,7 +752,7 @@ assemble_rootfs_config
 
 if [ "${FAST}" != "1" ]; then
   cp "${OUT_DIR}/libgcc_s.so.1" "${ROOTFS_DIR}/lib/libgcc_s.so.1"
-  docker run --rm --platform linux/amd64 -v "${ROOTFS_DIR}:/rootfs" alpine:3.23 \
+  docker run --rm --platform "${DOCKER_PLATFORM}" -v "${ROOTFS_DIR}:/rootfs" alpine:3.23 \
     chroot /rootfs /usr/local/bin/oil --version
 fi
 
@@ -724,32 +768,38 @@ fi
 # Syntax checks cannot establish runtime semantics; exercise the POSIX constructs
 # used by the boot scripts separately before checking each script's syntax.
 echo "→ Checking initramfs shell scripts..."
-"${ROOTFS_DIR}/bin/busybox" sh -ec '
-  set -u
-  f() { local_value=$1; [ "$local_value" = ok ]; }
-  value=$(f ok && printf ok)
-  [ "$value" = ok ]
-  for value in one two; do case "$value" in two) break ;; esac; done
-  [ "$value" = two ]
-'
 find "${ROOTFS_DIR}" -type f -exec grep -Il '^#!' {} + | while IFS= read -r script; do
   IFS= read -r first < "${script}" || continue
   case "${first}" in
     '#!/bin/toybox sh'|'#!/usr/bin/toybox sh')
-      sed -i '1c\#!/bin/sh' "${script}"
+      sed -i.bak '1s|.*|#!/bin/sh|' "${script}"
+      rm -f "${script}.bak"
       first='#!/bin/sh'
       ;;
   esac
   case "${first}" in
     '#!/bin/sh')
-      "${ROOTFS_DIR}/bin/busybox" sh -n "${script}" || { echo "shell syntax error: ${script}" >&2; exit 1; }
+      printf '/rootfs/%s\n' "${script#"${ROOTFS_DIR}/"}"
       ;;
     '#!'*sh|'#!'*sh\ *|'#!/usr/bin/env '*sh*)
       echo "unsupported initramfs shell interpreter: ${script}: ${first}" >&2
       exit 1
       ;;
   esac
-done
+done > "${OUT_DIR}/initramfs-shell-files"
+docker run --rm -i --network none --platform "${DOCKER_PLATFORM}" \
+  -v "${ROOTFS_DIR}:/rootfs:ro" alpine:3.21 /rootfs/bin/busybox sh -ec '
+  set -u
+  /rootfs/bin/busybox --list | grep -qx passwd || { echo "BusyBox passwd is required for console provisioning" >&2; exit 1; }
+  f() { local_value=$1; [ "$local_value" = ok ]; }
+  value=$(f ok && printf ok)
+  [ "$value" = ok ]
+  for value in one two; do case "$value" in two) break ;; esac; done
+  [ "$value" = two ]
+  while IFS= read -r script; do
+    /rootfs/bin/busybox sh -n "$script" || { echo "shell syntax error: $script" >&2; exit 1; }
+  done
+' < "${OUT_DIR}/initramfs-shell-files"
 
 # Build initramfs
 echo "→ Building initramfs..."
@@ -770,6 +820,12 @@ fi
 
 if [ "${BUILD_ONLY}" = "1" ]; then
   exit 0
+fi
+
+if [ "${ARCH}" = aarch64 ]; then
+  exec qemu-system-aarch64 -M virt -cpu "${QEMU_CPU:-max}" -accel "${ACCEL:-tcg}" \
+    -m "${MEMORY_MB}" -smp 2 -nographic -no-reboot -kernel "${KERNEL_IMAGE}" \
+    -initrd "${INITRAMFS}" -append 'console=ttyAMA0,115200 init=/init quiet'
 fi
 
 # shellcheck source=scripts/lib/qemu-boot-x86_64.sh

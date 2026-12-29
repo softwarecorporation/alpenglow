@@ -73,18 +73,6 @@ require_cmd zstd
 # Oil ships in every edition but fast. The image builder builds its own musl
 # payload with wax enabled; the installer is built independently below.
 
-if [ "${ARCH}" = "aarch64" ] && [ "${BUILD_PROFILE}" = "desktop" ]; then
-  cargo build --release --target "${RUST_TARGET}" --manifest-path "${ROOT_DIR}/system/installer/Cargo.toml" \
-    --target-dir "${ROOT_DIR}/target" --bin alpenglow-install
-  mkdir -p "${OUT_DIR}"
-  INSTALLER_BIN="${OUT_DIR}/alpenglow-install"
-  cp "${INSTALLER_DIR}/alpenglow-install" "${INSTALLER_BIN}"
-  # Drop Cargo/sysroot trees before the kernel+image step; GHA aarch64 desktop OOMs disk otherwise.
-  rm -rf "${ROOT_DIR}/target" "${ROOT_DIR}/build/sysroots" "${ROOT_DIR}/.zig-cache"
-  sh "${ROOT_DIR}/scripts/build-aarch64-efi-release.sh" "${EDITION}" "${VERSION}" "${INSTALLER_BIN}"
-  exit 0
-fi
-
 build_installer() {
   if [ -n "${RUST_TARGET}" ]; then
     cargo build --release --target "${RUST_TARGET}" --manifest-path "${ROOT_DIR}/system/installer/Cargo.toml" \
@@ -100,6 +88,19 @@ build_host_gui_installer() {
     --target-dir "${ROOT_DIR}/target" --features gui --bin alpenglow-install-gui
   GUI_INSTALLER="${ROOT_DIR}/target/release/alpenglow-install-gui"
 }
+
+if [ "${ARCH}" = aarch64 ]; then
+  build_installer --bin alpenglow-install
+  INSTALLER_BIN="${INSTALLER_DIR}/alpenglow-install"
+  if [ "${BUILD_PROFILE}" = desktop ]; then
+    mkdir -p "${OUT_DIR}"
+    cp "${INSTALLER_BIN}" "${OUT_DIR}/alpenglow-install"
+    INSTALLER_BIN="${OUT_DIR}/alpenglow-install"
+    # Drop Cargo/sysroot trees before the kernel+image step; GHA aarch64 desktop OOMs disk otherwise.
+    rm -rf "${ROOT_DIR}/target" "${ROOT_DIR}/build/sysroots" "${ROOT_DIR}/.zig-cache"
+  fi
+  exec sh "${ROOT_DIR}/scripts/build-aarch64-efi-release.sh" "${ALPENGLOW_EDITION}" "${VERSION}" "${INSTALLER_BIN}"
+fi
 
 ALPENGLOW_VERSION="${VERSION}" ALPENGLOW_ARCH="${ARCH}" sh "${ROOT_DIR}/scripts/build-release.sh"
 build_installer --bin alpenglow-install

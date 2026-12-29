@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -ne 2 ]; then
-  echo "usage: $0 compressed-image expected-initramfs" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  echo "usage: $0 compressed-image expected-initramfs [path-on-esp]" >&2
   exit 2
 fi
 image=$1
 expected=$2
+esp_path=${3:-/boot/${expected##*/}}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 zstd -dc -- "$image" > "$tmp/disk.img"
@@ -26,7 +27,7 @@ with open(sys.argv[1], 'rb') as image:
     print(start * 512)
 PY
 )
-mcopy -i "$tmp/disk.img@@$offset" "::/boot/${expected##*/}" "$tmp/initramfs"
+mcopy -i "$tmp/disk.img@@$offset" "::$esp_path" "$tmp/initramfs"
 expected_size=$(wc -c < "$expected" | tr -d ' ')
 actual_size=$(wc -c < "$tmp/initramfs" | tr -d ' ')
 expected_hash=$(sha256sum "$expected" | cut -d ' ' -f 1)

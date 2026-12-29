@@ -2,9 +2,12 @@
 set -eu
 
 ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
-EDITION="${1:?edition required}"
+export ALPENGLOW_EDITION="${1:?edition required}"
 VERSION="${2:?version required}"
 INSTALLER="${3:?installer required}"
+. "${ROOT_DIR}/scripts/edition-resolve.sh"
+. "${ROOT_DIR}/scripts/lib/initramfs-codec-identity.sh"
+EDITION="${ALPENGLOW_SKU}"
 OUT_DIR="${ROOT_DIR}/build/release"
 ARM_DIR="${ROOT_DIR}/build/cross/aarch64"
 ASSET_DIR="${OUT_DIR}/assets"
@@ -46,31 +49,47 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for cmd in cpio curl gzip losetup mkfs.bcachefs mkfs.vfat sgdisk sudo tar xorriso zstd; do
+for cmd in cpio curl file gzip losetup mcopy mkfs.bcachefs mkfs.vfat python3 sgdisk sudo tar xorriso zstd; do
   require_cmd "${cmd}"
 done
 
 test -x "${INSTALLER}"
-sh "${ROOT_DIR}/scripts/build-aarch64-desktop.sh" "${EDITION}"
+file -b "${INSTALLER}" | grep -q '^ELF 64-bit LSB .*aarch64' || { echo "not an aarch64 installer: ${INSTALLER}" >&2; exit 1; }
+if [ "${EDITION}" = desktop ]; then
+  sh "${ROOT_DIR}/scripts/build-aarch64-desktop.sh" "${EDITION}"
+  KERNEL="${ARM_DIR}/vmlinuz-${EDITION}"
+  INITRAMFS="${ARM_DIR}/initramfs-${EDITION}.cpio.gz"
+  ROOTFS="${ARM_DIR}/rootfs-${EDITION}"
+  # build-aarch64-desktop.sh deletes ROOTFS after packing the initramfs.
 
-KERNEL="${ARM_DIR}/vmlinuz-${EDITION}"
-INITRAMFS="${ARM_DIR}/initramfs-${EDITION}.cpio.gz"
-ROOTFS="${ARM_DIR}/rootfs-${EDITION}"
+  # Kernel docker builds leave a root-owned linux-* tree plus debian/alpine images.
+  # Reclaim them before truncate(1G) — that is what OOMs GHA aarch64 desktop.
+  rm -f "${ARM_DIR}/linux-"*.tar.xz "${ARM_DIR}/initramfs-proper.cpio.lz4"
+  docker run --rm --platform linux/amd64 -v "${ARM_DIR}:/out" alpine:3.21 \
+    sh -c 'rm -rf /out/linux-* /out/rootfs-* /out/*.tar.xz' >/dev/null 2>&1 || true
+  rm -rf "${ROOTFS}" "${ARM_DIR}"/linux-* 2>/dev/null || true
+  rm -rf "${ROOT_DIR}/target" "${ROOT_DIR}/build/sysroots" "${ROOT_DIR}/.zig-cache" 2>/dev/null || true
+  docker rmi debian:bookworm-slim >/dev/null 2>&1 || true
+  docker image prune -af >/dev/null 2>&1 || true
+  docker builder prune -af >/dev/null 2>&1 || true
+  df -h "${ARM_DIR}" "${OUT_DIR}" / 2>/dev/null || df -h /
+else
+  NATIVE_DIR="${ARM_DIR}/${EDITION}"
+  KERNEL="${NATIVE_DIR}/vmlinuz"
+  INITRAMFS="${NATIVE_DIR}/initramfs.cpio.gz"
+  ROOTFS="${NATIVE_DIR}/rootfs"
+  require_state=1
+  [ "${FAST}" != 1 ] || require_state=0
+  rm -f "${KERNEL}" "${INITRAMFS}"
+  KERNEL_ARCH=aarch64 KERNEL_BUILD=1 BUILD_ONLY=1 ALPENGLOW_REQUIRE_STATE="${require_state}" \
+    INITRAMFS="${INITRAMFS}" sh "${ROOT_DIR}/scripts/boot-native.sh"
+  sh "${ROOT_DIR}/scripts/check-release-rootfs.sh" "${ROOTFS}"
+  python3 "${ROOT_DIR}/scripts/check-release-architecture.py" aarch64 "${ROOTFS}" "${KERNEL}"
+  initramfs_assert_codec_identity "${INITRAMFS}"
+fi
 test -s "${KERNEL}"
 test -s "${INITRAMFS}"
-# build-aarch64-desktop.sh deletes ROOTFS after packing the initramfs.
-
-# Kernel docker builds leave a root-owned linux-* tree plus debian/alpine images.
-# Reclaim them before truncate(1G) — that is what OOMs GHA aarch64 desktop.
-rm -f "${ARM_DIR}/linux-"*.tar.xz "${ARM_DIR}/initramfs-proper.cpio.lz4"
-docker run --rm --platform linux/amd64 -v "${ARM_DIR}:/out" alpine:3.21 \
-  sh -c 'rm -rf /out/linux-* /out/rootfs-* /out/*.tar.xz' >/dev/null 2>&1 || true
-rm -rf "${ROOTFS}" "${ARM_DIR}"/linux-* 2>/dev/null || true
-rm -rf "${ROOT_DIR}/target" "${ROOT_DIR}/build/sysroots" "${ROOT_DIR}/.zig-cache" 2>/dev/null || true
-docker rmi debian:bookworm-slim >/dev/null 2>&1 || true
-docker image prune -af >/dev/null 2>&1 || true
-docker builder prune -af >/dev/null 2>&1 || true
-df -h "${ARM_DIR}" "${OUT_DIR}" / 2>/dev/null || df -h /
+gzip -t "${INITRAMFS}"
 
 mkdir -p "${OUT_DIR}" "${ASSET_DIR}" "${MNT_ESP}"
 if [ ! -s "${LIMINE_DIR}/BOOTAA64.EFI" ] || [ ! -s "${LIMINE_DIR}/limine-uefi-cd.bin" ]; then
@@ -78,12 +97,12 @@ if [ ! -s "${LIMINE_DIR}/BOOTAA64.EFI" ] || [ ! -s "${LIMINE_DIR}/limine-uefi-cd
   curl -fsSL "https://github.com/limine-bootloader/limine/releases/download/v12.4.0/limine-binary.tar.xz" -o "${OUT_DIR}/limine-aarch64.tar.xz"
   tar -xJf "${OUT_DIR}/limine-aarch64.tar.xz" -C "${LIMINE_DIR}" --strip-components=1
 fi
-file "${LIMINE_DIR}/BOOTAA64.EFI" | grep -Eqi 'aarch64|arm aarch64'
-cat > "${BOOT_CONFIG}" <<'EOF'
+file -b "${LIMINE_DIR}/BOOTAA64.EFI" | grep -Eqi 'PE32.*(aarch64|arm64)'
+cat > "${BOOT_CONFIG}" <<EOF
 timeout: 3
 verbose: no
 
-/Alpenglow desktop
+/Alpenglow ${EDITION}
   protocol: linux
   path: boot():/EFI/Alpenglow/vmlinuz
   cmdline: console=tty0 console=ttyAMA0,115200 init=/init alpenglow.state=LABEL=alpenglow-state
@@ -96,6 +115,7 @@ sgdisk -o "${IMAGE}" >/dev/null
 sgdisk -n 1:2048:+"${ESP_SIZE_MB}"M -t 1:EF00 -c 1:ALPENGLOW-EFI "${IMAGE}" >/dev/null
 sgdisk -n 2:0:0 -t 2:8300 -c 2:alpenglow-state "${IMAGE}" >/dev/null
 LOOP_DEV="$(sudo losetup --find --show --partscan "${IMAGE}")"
+[ -n "${LOOP_DEV}" ] || { echo 'losetup returned no ARM release loop device' >&2; exit 1; }
 sudo mkfs.vfat -F 32 -n ALP_EFI "${LOOP_DEV}p1" >/dev/null
 # /state compression is a format-time default (editions.toml state_compression);
 # it lives in the superblock, so mounts need no extra option. fast: none.
@@ -106,6 +126,10 @@ case "${STATE_COMPRESSION:-none}" in
 esac
 sudo mkfs.bcachefs ${STATE_MKFS_OPTS} -L alpenglow-state "${LOOP_DEV}p2" >/dev/null
 sudo mount "${LOOP_DEV}p1" "${MNT_ESP}"
+if [ "${ALPENGLOW_REQUIRE_KERNEL_FAT:-0}" = 1 ]; then
+  mount_type=$(findmnt -n -o FSTYPE --mountpoint "${MNT_ESP}")
+  [ "$mount_type" = vfat ] || { echo "ARM release validation requires kernel vfat, got $mount_type" >&2; exit 1; }
+fi
 sudo mkdir -p "${MNT_ESP}/EFI/BOOT" "${MNT_ESP}/EFI/Alpenglow"
 sudo cp "${LIMINE_DIR}/BOOTAA64.EFI" "${MNT_ESP}/EFI/BOOT/BOOTAA64.EFI"
 sudo cp "${BOOT_CONFIG}" "${MNT_ESP}/limine.conf"
@@ -118,16 +142,35 @@ python3 "${ROOT_DIR}/scripts/check-release-architecture.py" --uefi-image "${IMAG
 
 zstd -T0 -6 -c "${IMAGE}" > "${COMPRESSED_IMAGE}"
 rm -f "${IMAGE}"
+sh "${ROOT_DIR}/scripts/check-compressed-initramfs.sh" "${COMPRESSED_IMAGE}" "${INITRAMFS}" /EFI/Alpenglow/initramfs.cpio.gz
 sha256_file "${COMPRESSED_IMAGE}"
 
 LIVE_ROOT="$(mktemp -d)"
 echo "==> Packing live installer initramfs"
 ( cd "${LIVE_ROOT}" && gzip -dc "${INITRAMFS}" | cpio -idm 2>/dev/null )
-mkdir -p "${LIVE_ROOT}/run/alpenglow" "${LIVE_ROOT}/usr/bin"
+mkdir -p "${LIVE_ROOT}/usr/bin"
 cp "${INSTALLER}" "${LIVE_ROOT}/usr/bin/alpenglow-install"
-cp "${COMPRESSED_IMAGE}" "${LIVE_ROOT}/run/alpenglow/alpenglow.img.zst"
+if [ "${EDITION}" = desktop ]; then
+  mkdir -p "${LIVE_ROOT}/run/alpenglow"
+  cp "${COMPRESSED_IMAGE}" "${LIVE_ROOT}/run/alpenglow/alpenglow.img.zst"
+else
+  # Both appliance inits mount tmpfs over /run. Expose the installer's
+  # default source only after dinit's final mount, without copying it twice.
+  mkdir -p "${LIVE_ROOT}/usr/share/alpenglow"
+  cp "${COMPRESSED_IMAGE}" "${LIVE_ROOT}/usr/share/alpenglow/alpenglow.img.zst"
+  cat > "${LIVE_ROOT}/etc/dinit.d/live-installer" <<'EOF'
+type = scripted
+command = /bin/sh -ec "/bin/mkdir -p /run/alpenglow; /bin/ln -s /usr/share/alpenglow/alpenglow.img.zst /run/alpenglow/alpenglow.img.zst; test -s /run/alpenglow/alpenglow.img.zst"
+depends-on = mount-filesystems
+restart = no
+EOF
+  for service in boot shell-ttyAMA0; do
+    echo 'depends-on = live-installer' >> "${LIVE_ROOT}/etc/dinit.d/${service}"
+  done
+  sh "${ROOT_DIR}/scripts/check-release-rootfs.sh" "${LIVE_ROOT}"
+fi
 python3 "${ROOT_DIR}/scripts/check-release-architecture.py" aarch64 "${LIVE_ROOT}" "${KERNEL}"
-( cd "${LIVE_ROOT}" && find . -print | cpio -o -H newc 2>/dev/null | gzip -1 > "${LIVE_INITRAMFS}" )
+initramfs_pack "${LIVE_ROOT}" "${LIVE_INITRAMFS}"
 rm -rf "${LIVE_ROOT}"
 LIVE_ROOT=""
 

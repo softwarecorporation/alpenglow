@@ -330,6 +330,15 @@ jobs:
           ALPENGLOW_EDITION: ${{ matrix.edition }}
         run: sh scripts/test-release-x86-boot.sh "build/release/assets/alpenglow-${VERSION}-${EDITION}-x86_64.img.zst"
 
+      - name: Boot aarch64 appliance disk and live ISO with UEFI
+        if: matrix.arch == 'aarch64' && matrix.edition != 'desktop'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ALPENGLOW_EDITION: ${{ matrix.edition }}
+        run: |
+          base="build/release/assets/alpenglow-$VERSION-$ALPENGLOW_EDITION-aarch64"
+          sh scripts/test-release-aarch64-boot.sh "$base.img.zst" "$base.iso"
+
       - name: Boot aarch64 desktop ISO with UEFI
         if: matrix.arch == 'aarch64' && startsWith(matrix.edition, 'desktop')
         run: |

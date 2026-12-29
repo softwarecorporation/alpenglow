@@ -6,7 +6,7 @@ set -eu
 
 ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 EDITION="${ALPENGLOW_EDITION:-potato}"
-ARCH="${KERNEL_ARCH:-x86_64}"
+ARCH="${KERNEL_ARCH:-${ALPENGLOW_ARCH:-x86_64}}"
 BOOT=0
 BUILD_ONLY=0
 
@@ -29,13 +29,15 @@ export KERNEL_ARCH="$ARCH"
 # shellcheck source=scripts/edition-resolve.sh
 . "${ROOT_DIR}/scripts/edition-resolve.sh"
 
-if [ "$ARCH" = "aarch64" ]; then
+if [ "$ARCH" = aarch64 ] || [ "$ARCH" = arm64 ]; then
   case "${ALPENGLOW_SKU}" in
     desktop)
       exec sh "${ROOT_DIR}/scripts/build-aarch64-desktop.sh" desktop
       ;;
     *)
-      exec sh "${ROOT_DIR}/scripts/build-aarch64-fast.sh"
+      [ "$BOOT" = 1 ] || BUILD_ONLY=1
+      export BUILD_ONLY
+      exec sh "${ROOT_DIR}/scripts/boot-native.sh"
       ;;
   esac
 fi

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compose each x86 edition's rootfs with the release assembler (the code
+# Compose each appliance edition's rootfs with the release assembler (the code
 # boot-native.sh runs), using stub service binaries, and check it against
 # editions.toml with check-release-rootfs.sh. No Docker, kernel or network.
 set -eu
@@ -24,6 +24,7 @@ compose() (
   ROOTFS_DIR="${OUT_DIR}/rootfs"
   BACKEND_DIR="${REPO_ROOT}/system/backends/appliance"
   ALPENGLOW_MODULE="${OUT_DIR}/none.ko"
+  [ "${FAST}" != 1 ] || ZIG_INIT=1
   [ "${ZIG_INIT:-0}" != "1" ] || stub "${OUT_DIR}/alpenglow-init"
   mkdir -p "${ROOTFS_DIR}/bin" "${ROOTFS_DIR}/sbin" "${ROOTFS_DIR}/etc/alpenglow" "${ROOTFS_DIR}/dev"
   stub "${ROOTFS_DIR}/bin/toybox"
@@ -77,6 +78,36 @@ for edition in potato internet desktop fast; do
 done
 grep -qx 'depends-on = state-mount' "${tmp}/release-potato/rootfs/etc/dinit.d/boot" ||
   fail "potato release: persistent state must remain required"
+
+for edition in fast potato internet; do
+  out="${tmp}/arm-${edition}"
+  payloads "${out}"
+  require_state=1
+  [ "${edition}" != fast ] || require_state=0
+  ARCH=aarch64 ALPENGLOW_REQUIRE_STATE="${require_state}" compose "${edition}" "${out}"
+  check "${edition}" "${out}" >/dev/null || fail "${edition}: ARM release rootfs rejected"
+  root="${out}/rootfs"
+  units="${root}/etc/dinit.d"
+  cmp "${REPO_ROOT}/system/backends/appliance/packages-${edition}.txt" "${root}/etc/alpenglow/world"
+  grep -qx 'waits-for = shell-ttyAMA0' "${units}/boot"
+  grep -q 'getty -L -l /usr/local/bin/alpenglow-login 115200 ttyAMA0 ' "${units}/shell-ttyAMA0"
+  [ ! -e "${units}/shell-ttyS0" ] || fail "${edition}: x86 console on ARM"
+  if [ "${edition}" = internet ]; then
+    grep -Fqx 'exec </dev/ttyAMA0 >/dev/ttyAMA0 2>&1' "${root}/init"
+  else
+    cmp "${out}/alpenglow-init" "${root}/init"
+  fi
+  if [ "${edition}" = fast ]; then
+    [ ! -e "${root}/usr/local/bin/oil" ] || fail 'ARM fast shipped Oil'
+    ! grep -q state-mount "${units}/shell-ttyAMA0" || fail 'ARM fast requires state'
+  else
+    grep -qx 'depends-on = state-mount' "${units}/shell-ttyAMA0"
+    grep -qx 'depends-on = state-mount' "${units}/boot"
+    [ "$(readlink "${root}/lib/ld-musl-aarch64.so.1")" = /opt/oil/lib/ld-musl-aarch64.so.1 ]
+    grep -qx '/opt/oil/lib' "${root}/etc/ld-musl-aarch64.path"
+    [ ! -e "${root}/etc/ld-musl-x86_64.path" ] || fail "${edition}: x86 musl path on ARM"
+  fi
+done
 
 # The generated boot service does not import boot.d: a leftover link is inert.
 out="${tmp}/inactive-service"
@@ -160,7 +191,7 @@ sed -n '/^if world_has sdhcp; then$/,/^# Graphical builds:/p' "${REPO_ROOT}/scri
 [ -s "${tmp}/build-sdhcp.sh" ] || fail "DHCP build fixture is empty"
 (
   OUT_DIR="${tmp}/failed-dhcp"
-  ROOT_DIR="${REPO_ROOT}"
+  export ROOT_DIR="${REPO_ROOT}" DOCKER_PLATFORM=linux/amd64
   stub "${OUT_DIR}/sdhcp/usr/sbin/sdhcp"
   world_has() { return 0; }
   docker() { return 71; }
