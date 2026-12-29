@@ -2,7 +2,7 @@
 
 `alpenglow-install-gui` writes the Alpenglow disk image (`.img` or `.img.zst`) to a disk. It is
 built with [crepuscularity](https://github.com/tschk/crepuscularity) (`view!` templates on
-gpui-ce) and follows Calamares' page flow, trimmed to what an image-based installer can do:
+GPUI) and follows Calamares' page flow, trimmed to what an image-based installer can do:
 
 | Page | What it does |
 |------|--------------|

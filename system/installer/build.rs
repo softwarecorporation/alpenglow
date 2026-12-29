@@ -1,8 +1,8 @@
-// gpui-ce links X11 as well as Wayland. A static (musl) link of the GUI does not follow
+// GPUI enables the X11 and Wayland features of xkbcommon. A static musl link does not follow
 // libxkbcommon-x11 -> libxcb-xkb -> libxcb -> libXau/libXdmcp through shared-library NEEDED
 // entries, so name the archives explicitly. No-op for other targets and non-GUI builds.
 //
-// The GUI also needs a dynamically linked musl binary at runtime: wayland-client and wgpu
+// The GUI also needs a dynamically linked musl binary at runtime: the Wayland and GPU backends
 // dlopen libwayland-client/libvulkan, which a static musl executable cannot do (it panics
 // with NoWaylandLib). Build with `-C target-feature=-crt-static`. Raw rust-lld, unlike a cc
 // driver, neither records the program interpreter nor adds musl's start file, so do both

@@ -22,9 +22,8 @@ gui = ["dep:crepuscularity-gpui", "dep:gpui"]
 
 [dependencies]
 crepuscularity-tui = "0.4.12"
-crepuscularity-gpui = { version = "0.5.10", optional = true, features = ["font-kit", "wayland"] }
-# crepuscularity's view! macro emits `gpui::` paths; gpui-ce is the maintained fork it targets.
-gpui = { package = "gpui-ce", version = "0.2.2", default-features = false, optional = true }
+crepuscularity-gpui = { version = "0.5.0", optional = true, features = ["wayland"] }
+gpui = { version = "=0.2.2", default-features = false, optional = true, features = ["font-kit", "wayland"] }
 zstd = "0.14.3"
 sha2 = "0.11"
 crc32fast = "1"

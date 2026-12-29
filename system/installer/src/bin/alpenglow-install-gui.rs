@@ -24,7 +24,7 @@ fn main() {
         DiskIdentity, InstallPhase, InstallProgress,
     };
     use crepuscularity_gpui::prelude::*;
-    use crepuscularity_gpui::{application, bounds, point, size, App, ClickEvent};
+    use gpui::{bounds, point, size, App, Application, ClickEvent};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -185,7 +185,7 @@ fn main() {
                     if let Some(next) = self.step.next() {
                         self.goto(next, cx);
                         if next == Step::Review {
-                            self.input_focus.focus(window, cx);
+                            self.input_focus.focus(window);
                         }
                     }
                 }
@@ -807,7 +807,7 @@ fn main() {
     }
 
     let (source, _) = parse_install_args(std::env::args_os().skip(1));
-    application().run(|cx: &mut App| {
+    Application::new().run(|cx: &mut App| {
         let options = gpui_window_options(
             "alpenglow.installer",
             "Alpenglow Installer",

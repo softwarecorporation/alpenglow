@@ -579,14 +579,23 @@ mod tests {
         put64(header, 32, alternate);
         let crc = header_crc(header);
         put32(header, 16, crc);
+        put32(&mut image, 446 + 12, alternate as u32);
         let before = image[payload.clone()].to_vec();
         let mut disk = enlarge(&image, 16384);
-        relocate_in(
+        let outcome = relocate_in(
             &mut Cursor::new(&mut disk),
             16384 * SECTOR,
             image.len() as u64,
         )
         .unwrap();
+        assert_eq!(
+            outcome,
+            GptOutcome::Moved {
+                from_lba: alternate,
+                to_lba: 16383,
+            }
+        );
+        assert_valid_gpt(&disk);
         assert_eq!(disk[payload], before);
     }
 
