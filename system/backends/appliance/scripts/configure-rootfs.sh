@@ -253,22 +253,40 @@ case "${SESSION}" in
   alpenglowed)
     boot_add seatd
     if [ "${ALPENGLOWED_ROLE}" = "potato" ] || [ "${ALPENGLOWED_ROLE}" = "potatoes" ] || [ "${ALPENGLOW_DESKTOP_FULL}" != "1" ]; then
-      boot_strip alpenglowed pipewire wireplumber
+      boot_strip greetd alpenglowed pipewire wireplumber
       boot_add alpenglowed-lite
+      boot_add foot
+    elif boot_has greetd; then
+      # The installed desktop has one VT owner. Foot also pulls in the direct session.
+      boot_strip alpenglowed alpenglowed-lite foot
+      ensure_group greetd 782
+      ensure_user greetd 782 782 /var/empty /bin/sh
+      ensure_group messagebus 783
+      ensure_user messagebus 783 783 /var/empty
+      mkdir -p "${ROOTFS}/var/empty"
+      for account in alpenglow greetd messagebus; do
+        if ! grep -q "^${account}:" "${ROOTFS}/etc/shadow" 2>/dev/null; then
+          printf '%s:!:19999:0:99999:7:::\n' "${account}" >> "${ROOTFS}/etc/shadow"
+        fi
+      done
+      chmod 600 "${ROOTFS}/etc/shadow"
     else
       boot_add alpenglowed
+      boot_add foot
     fi
-    boot_add foot
     ;;
   sold)
     boot_add seatd
     boot_add sold
-    boot_strip alpenglowed alpenglowed-lite
+    boot_strip greetd alpenglowed alpenglowed-lite foot
     ;;
   cage)
     boot_add seatd
     boot_add cage
-    boot_strip alpenglowed alpenglowed-lite
+    boot_strip greetd alpenglowed alpenglowed-lite foot
+    ;;
+  none)
+    boot_strip greetd alpenglowed alpenglowed-lite foot
     ;;
 esac
 
@@ -284,6 +302,9 @@ esac
 
 # Copy overlay files and scripts
 cp -R "${OVERLAY_DIR}/." "${ROOTFS}/"
+if boot_has greetd && [ "${ALPENGLOW_AUTOLOGIN:-0}" = 1 ]; then
+  ln -sf config-autologin.toml "${ROOTFS}/etc/greetd/config.toml"
+fi
 cp "${BIN_SRC}/alpenglow-session-start" "${ROOTFS}/usr/local/bin/"
 cp "${BIN_SRC}/alpenglow-role-publish" "${ROOTFS}/usr/local/bin/"
 chmod 755 \

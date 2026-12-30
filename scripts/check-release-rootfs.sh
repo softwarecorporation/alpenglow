@@ -70,6 +70,73 @@ else
   fi
 fi
 
+# The x86 desktop disk is packed before the live wizard takes over the seat.
+# Check the final graph: the native assembler skips unavailable optional units.
+arch="${KERNEL_ARCH:-${ALPENGLOW_ARCH:-x86_64}}"
+if [ "${ALPENGLOW_SKU}" = desktop ] && [ "${ALPENGLOW_DESKTOP_FULL:-1}" = 1 ] &&
+   [ "${ARTIFACT:-image}" = image ] && { [ "${arch}" = x86_64 ] || [ "${arch}" = amd64 ]; }; then
+  units="${ROOTFS}/etc/dinit.d"
+  for exe in /usr/bin/greetd /usr/bin/agreety /usr/bin/cage /usr/bin/seatd /sbin/udevd /sbin/udevadm \
+    /usr/bin/dbus-daemon /usr/bin/dbus-uuidgen /usr/libexec/iwd /sbin/unix_chkpwd \
+    /usr/local/bin/udev-coldplug /usr/local/bin/alpenglow-login /usr/local/bin/alpenglow-role-publish \
+    /usr/local/bin/alpenglow-session-start /usr/local/bin/mount-state.sh \
+    /usr/bin/alpenglowed-run.sh /usr/bin/alpenglowed-bin /lib/ld-musl-x86_64.so.1 /lib64/ld-linux-x86-64.so.2; do
+    [ -f "${ROOTFS}${exe}" ] && [ -s "${ROOTFS}${exe}" ] && [ -x "${ROOTFS}${exe}" ] ||
+      problem "missing or non-executable desktop payload: ${exe}"
+  done
+  # PAM modules and D-Bus policy are loaded at runtime, not by the ELF loader.
+  for file in /etc/pam.d/greetd /etc/pam.d/base-auth /etc/pam.d/base-account /etc/pam.d/base-password \
+    /etc/pam.d/base-session /etc/pam.d/base-session-noninteractive /usr/lib/security/pam_unix.so \
+    /usr/lib/security/pam_rundir.so /usr/lib/security/pam_nologin.so /usr/lib/security/pam_env.so \
+    /usr/lib/security/pam_limits.so /etc/dbus-1/system.conf /usr/share/dbus-1/system.conf /usr/share/dbus-1/system.d/iwd-dbus.conf; do
+    [ -f "${ROOTFS}${file}" ] && [ -s "${ROOTFS}${file}" ] || problem "missing desktop runtime file: ${file}"
+  done
+
+  for svc in greetd iwd shell-ttyS0; do
+    boot_has "${svc}" || problem "${svc} is not started at boot"
+  done
+  for svc in live-installer desktop alpenglowed alpenglowed-lite alpenglow-session foot cage sold; do
+    boot_has "${svc}" && problem "installed desktop must not start ${svc}"
+  done
+  for edge in greetd:state-mount greetd:seatd greetd:udev-coldplug greetd:desktop-runtime greetd:alpenglow-role \
+    desktop-runtime:state-mount desktop-runtime:mount-filesystems alpenglow-role:mount-filesystems seatd:mount-filesystems \
+    udev-coldplug:udevd udevd:mount-filesystems iwd:dbus dbus:mount-filesystems; do
+    [ -s "${units}/${edge#*:}" ] && grep -Fqx "depends-on = ${edge#*:}" "${units}/${edge%:*}" ||
+      problem "${edge%:*} must depend on ${edge#*:}"
+  done
+  for pair in greetd:/usr/bin/greetd iwd:/usr/libexec/iwd udevd:/sbin/udevd udev-coldplug:/usr/local/bin/udev-coldplug \
+    alpenglow-role:/usr/local/bin/alpenglow-role-publish state-mount:/usr/local/bin/mount-state.sh; do
+    grep -Fqx "command = ${pair#*:}" "${units}/${pair%:*}" || problem "${pair%:*} must run ${pair#*:}"
+  done
+  grep -q '^command = .*/usr/bin/dbus-daemon --system' "${units}/dbus" || problem 'dbus must start the system bus'
+  grep -Eq '^command = /usr/bin/seatd -g alpenglow( |$)' "${units}/seatd" || problem 'seatd must grant access to alpenglow'
+  grep -Fqx 'command = /usr/local/bin/alpenglow-session-start --prepare' "${units}/desktop-runtime" ||
+    problem 'desktop-runtime must only prepare the session'
+  grep -q '^command = /bin/toybox getty -L -l /usr/local/bin/alpenglow-login 115200 ttyS0 ' "${units}/shell-ttyS0" ||
+    problem 'shell-ttyS0 must use the first-login wrapper'
+
+  for account in root greetd alpenglow messagebus; do
+    awk -F: -v name="${account}" '$1 == name { count++; locked = $2 == "!" } END { exit !(count == 1 && locked) }' \
+      "${ROOTFS}/etc/shadow" || problem "${account} must ship locked"
+  done
+  grep -q '^alpenglow:x:770:770:' "${ROOTFS}/etc/passwd" || problem 'alpenglow must use the state owner 770:770'
+  grep -q '^alpenglow:x:770:' "${ROOTFS}/etc/group" || problem 'seatd requires the alpenglow group at GID 770'
+  for account in greetd messagebus; do
+    grep -Eq "^${account}:x:[1-9][0-9]*:[1-9][0-9]*:" "${ROOTFS}/etc/passwd" || problem "missing non-root ${account} user"
+  done
+  # Check the effective config, not just the existence of the autologin template.
+  awk -F ' *= *' '
+    /^\[/ { section = $0; next }
+    NF == 2 { config[section, $1] = $2 }
+    END {
+      exit !(config["[terminal]", "vt"] == "1" &&
+        config["[default_session]", "user"] == "\"greetd\"" &&
+        config["[default_session]", "command"] == "\"/usr/bin/agreety --cmd /usr/local/bin/alpenglow-session-start\"" &&
+        config["[initial_session]", "user"] == "\"alpenglow\"" &&
+        config["[initial_session]", "command"] == "\"/usr/local/bin/alpenglow-session-start\"")
+    }' "${ROOTFS}/etc/greetd/config.toml" || problem '/etc/greetd/config.toml must start alpenglow on VT1 with an unprivileged agreety fallback'
+fi
+
 if [ -n "${problems}" ]; then
   printf 'check-release-rootfs: %s image does not match editions.toml:\n%s' "${ALPENGLOW_SKU}" "${problems}" >&2
   exit 1

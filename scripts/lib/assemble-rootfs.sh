@@ -17,6 +17,16 @@ restart = yes
 depends-on = mount-filesystems
 SHELL
 
+  if [ "${GRAPHICAL:-0}" = 1 ] && [ "${ZIG_INIT:-0}" != 1 ]; then
+    # The shell init already mounted /dev, /dev/shm and /run. Mounting over
+    # them a second time hides shared memory and the runtime directories.
+    cat > "${ROOTFS_DIR}/etc/dinit.d/mount-filesystems" << 'MOUNT'
+type = scripted
+command = /bin/sh -ec "mkdir -p /dev/pts /run/user; mount -t devpts devpts /dev/pts"
+restart = no
+MOUNT
+    return
+  fi
   cat > "${ROOTFS_DIR}/etc/dinit.d/mount-filesystems" << 'MOUNT'
 type = scripted
 command = /bin/toybox sh -c "/bin/toybox mount -t proc proc /proc; /bin/toybox mount -t sysfs sysfs /sys; /bin/toybox mount -t devtmpfs devtmpfs /dev; /bin/toybox mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run"
@@ -614,6 +624,9 @@ _assemble_production_rootfs() {
     sh "${BACKEND_DIR}/scripts/configure-rootfs.sh" "${ROOTFS_DIR}"
 
   _assemble_qemu_serial_login
+  if grep -qx 'depends-on = greetd' "${ROOTFS_DIR}/etc/dinit.d/boot"; then
+    sh "${ROOT_DIR}/scripts/lib/desktop-services.sh" "${ROOTFS_DIR}" greetd
+  fi
 
   if [ ! -f "${ROOTFS_DIR}/etc/dinit.d/mount-filesystems" ]; then
     _assemble_qemu_mount_units

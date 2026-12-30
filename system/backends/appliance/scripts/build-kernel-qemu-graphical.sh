@@ -49,7 +49,8 @@ docker run --rm --platform linux/amd64 \
     make ARCH=x86_64 olddefconfig
     ./scripts/config --disable OBJTOOL --disable STACK_VALIDATION --disable UNWINDER_ORC 2>/dev/null || true
     make ARCH=x86_64 olddefconfig
-    for option in EFI_STUB DRM_VIRTIO_GPU INPUT_EVDEV VIRTIO_INPUT VIRTIO_BLK BCACHEFS_FS; do
+    for option in EFI_STUB DRM_VIRTIO_GPU INPUT_EVDEV VIRTIO_INPUT VIRTIO_BLK BCACHEFS_FS \
+        INOTIFY_USER PACKET RFKILL CRYPTO_USER_API_HASH CRYPTO_USER_API_SKCIPHER; do
       grep -qx "CONFIG_${option}=y" .config || { echo "missing built-in ${option}" >&2; exit 1; }
     done
     echo "→ kernel compile (first run: 10–20 min)..."

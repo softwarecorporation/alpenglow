@@ -1,6 +1,6 @@
 # Skips GPUI greeter: greetd runs the desktop session directly.
 # Enable by: ln -sf config-autologin.toml /etc/greetd/config.toml
-# Or touch /etc/alpenglow/autologin at image build time.
+# Or set ALPENGLOW_AUTOLOGIN=1 at image build time.
 
 [terminal]
 vt = 1
@@ -9,5 +9,7 @@ vt = 1
 command = "/usr/local/bin/alpenglow-session-start"
 user = "alpenglow"
 
-# Dev: skip greetd and start desktop from dinit (set ALPENGLOW_SKIP_GREETD=1 at image build)
-# [default_session] is unused when initial_session is set
+# greetd requires a fallback after the initial session ends.
+[default_session]
+command = "/usr/bin/agreety --cmd /usr/local/bin/alpenglow-session-start"
+user = "greetd"

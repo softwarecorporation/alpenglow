@@ -20,19 +20,34 @@ copy_defaults() {
     chmod -R u+rw,go+r "${USER_CONFIG_DIR}"
   fi
 }
-copy_defaults
+uid="$(id -u)"
+if [ "${uid}" = 0 ]; then
+  copy_defaults
+  if [ "${1:-}" = --prepare ]; then
+    # greetd runs the actual session without permission to change /etc or /run.
+    mkdir -p /run/user/770
+    chmod 700 /run/user/770
+    chown 770:770 /run/user/770
+    exit 0
+  fi
+elif [ "${uid}" = 770 ]; then
+  # The state mount keeps the home directory and Oil owned by root.
+  export XDG_CONFIG_HOME=/var/lib/alpenglow/system/config
+  export XDG_DATA_HOME=/var/lib/alpenglow/system/data
+  export XDG_STATE_HOME=/var/lib/alpenglow/system/state
+  export XDG_CACHE_HOME=/var/cache/alpenglow
+fi
 
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${uid}}"
 export GDK_BACKEND=wayland
 export QT_QPA_PLATFORM=wayland
 export SDL_VIDEODRIVER=wayland
 export _JAVA_AWT_WM_NONREPARENTING=1
 export CLUTTER_BACKEND=wayland
-export FREEDESKTOP_MONITORS="${FREEDESKTOP_MONITORS:-/run/user/$(id -u)/monitors}"
+export FREEDESKTOP_MONITORS="${FREEDESKTOP_MONITORS:-${XDG_RUNTIME_DIR}/monitors}"
 
 mkdir -p "${XDG_RUNTIME_DIR}"
 chmod 700 "${XDG_RUNTIME_DIR}"
-mkdir -p /run/alpenglow
 
 if [ -z "${ALPENGLOWED_ROLE:-}" ]; then
   if [ -s /run/alpenglow/role ]; then
@@ -57,7 +72,6 @@ if [ -z "${ALPENGLOWED_ROLE:-}" ]; then
 fi
 ALPENGLOWED_ROLE="${ALPENGLOWED_ROLE:-desktop}"
 export ALPENGLOWED_ROLE
-printf '%s\n' "${ALPENGLOWED_ROLE}" >/run/alpenglow/role
 
 case "${ALPENGLOWED_ROLE}" in
   kiosk)
@@ -86,6 +100,10 @@ if [ "${ALPENGLOWED_ROLE}" = "potato" ] || [ "${ALPENGLOWED_ROLE}" = "potatoes" 
   if [ -x /usr/bin/alpenglowed-lite ]; then
     SHELL_BIN="/usr/bin/alpenglowed-lite"
   fi
+elif [ -x /usr/bin/alpenglowed-run.sh ]; then
+  # Keep Debian's library search path on the client, away from musl Cage.
+  SHELL_BIN=/usr/bin/alpenglowed-run.sh
+  export LIBSEAT_BACKEND=seatd WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
 elif [ ! -x "${SHELL_BIN}" ] && command -v alpenglowed >/dev/null 2>&1; then
   SHELL_BIN="$(command -v alpenglowed)"
 elif [ ! -x "${SHELL_BIN}" ] && [ -x /usr/bin/alpenglowed-bin ]; then

@@ -61,26 +61,34 @@ def screendump(work):
     (work / "frame.ppm").replace(work / "screen.ppm")
 
 
-def missing_units(serial, live):
+def missing_units(serial, arch, live):
     log = serial.read_text(errors="replace") if serial.exists() else ""
     if "Kernel panic" in log:
         raise RuntimeError("kernel panic on serial")
     started = set(re.findall(r"\[  OK  \] (\S+)", log))
     if not live and ("live-installer" in started or "alpenglow.live=1" in log):
         raise RuntimeError("installed disk started in live installer mode")
-    required = {"live-installer", "desktop"} if live else {"boot"}
+    if live and started.intersection({"greetd", "alpenglowed", "alpenglowed-lite", "foot"}):
+        raise RuntimeError("a second desktop started alongside the live installer")
+    required = {"boot", "seatd", "udev-coldplug"}
+    if live:
+        required.update({"live-installer", "desktop"})
+    elif arch == "x86_64":
+        required.update({"greetd", "desktop-runtime", "dbus", "iwd", "state-mount"})
+    else:
+        required.add("desktop")
     failed = required.intersection(re.findall(r"\[(?:FAILED|STOPPD)\] (\S+)", log))
     if failed:
         raise RuntimeError(f"dinit failed or stopped: {sorted(failed)}")
     return required - started
 
 
-def observe(proc, work, live):
+def observe(proc, work, arch, live):
     deadline = time.monotonic() + 360
     serial = work / "serial.log"
     ready_since = None
     while proc.poll() is None:
-        missing = missing_units(serial, live)
+        missing = missing_units(serial, arch, live)
         now = time.monotonic()
         if now >= deadline:
             stage = "the Install Alpenglow screen" if live else "the post-boot disk check"
@@ -99,10 +107,14 @@ def observe(proc, work, live):
             if not live and title:
                 raise RuntimeError("installed disk displays the installer")
             # A dinit process can be up well before Cage paints its first frame.
+            if not live and arch == "x86_64" and not re.search(r"search\s+desktop\s+actions", text, re.I):
+                ready_since = None
+                time.sleep(3)
+                continue
             if title or (not live and now - ready_since >= 20):
                 if proc.poll() is not None:
                     break
-                if not missing_units(serial, live):  # recheck for a panic or late installer during OCR
+                if not missing_units(serial, arch, live):  # recheck for a panic or late installer during OCR
                     return
         time.sleep(3)
     raise RuntimeError(f"QEMU exited early (status {proc.returncode})")
@@ -126,7 +138,7 @@ def boot(arch, source, live, work, evidence):
 
     proc = subprocess.Popen(args, cwd=work, stdin=subprocess.DEVNULL)
     try:
-        observe(proc, work, live)
+        observe(proc, work, arch, live)
     except Exception:
         if proc.poll() is None and not (work / "screen.ppm").exists():
             try:

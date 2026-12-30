@@ -124,10 +124,6 @@ fi
 sha256_file "${COMPRESSED_IMAGE}"
 
 LIVE_ROOT="${ROOT_DIR}/build/native/rootfs"
-if [ -n "${GUI_INSTALLER}" ]; then
-  sh "${ROOT_DIR}/system/backends/appliance/scripts/build-cage.sh" "${OUT_DIR}/installer"
-  cp -R "${OUT_DIR}/installer/cage/." "${LIVE_ROOT}/"
-fi
 sh "${ROOT_DIR}/scripts/stage-live-installer.sh" "${LIVE_ROOT}" "${COMPRESSED_IMAGE}" "${INSTALLER_DIR}/alpenglow-install" "${GUI_INSTALLER}"
 if [ -n "${GUI_INSTALLER}" ]; then
   docker run --rm --platform linux/amd64 --network none -v "${LIVE_ROOT}:/live:ro" alpine:3.21 \

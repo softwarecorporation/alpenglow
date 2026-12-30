@@ -90,15 +90,15 @@ printf '%s' "$count" > "${PROBE_LOG}"
 [ "$count" -ne "$PROBE_FAIL_AT" ] || exit 71
 EOF
 chmod +x "${tmp}/bin/docker"
-for binary in iwd/usr/libexec/iwd greetd/usr/bin/greetd dropbear/usr/bin/dropbear chrony/usr/sbin/chronyd dnsmasq/usr/sbin/dnsmasq; do
+for binary in cage/usr/libexec/iwd cage/usr/bin/greetd dropbear/usr/bin/dropbear chrony/usr/sbin/chronyd dnsmasq/usr/sbin/dnsmasq; do
   mkdir -p "${tmp}/build/native/$(dirname "$binary")"
   printf 'stale binary\n' > "${tmp}/build/native/${binary}"
 done
-for fail_at in 1 2 3 4 5; do
+for fail_at in 1 2 3 4; do
   printf 0 > "${tmp}/calls"
   status=0
   PATH="${tmp}/bin:${PATH}" PROBE_LOG="${tmp}/calls" PROBE_FAIL_AT="$fail_at" \
-    ARCH=x86_64 DOCKER_PLATFORM=linux/amd64 \
+    ARCH=x86_64 DOCKER_PLATFORM=linux/amd64 GRAPHICAL=1 BACKEND_DIR="${root}/system/backends/appliance" \
     BUILD_SERVICES=1 OUT_DIR="${tmp}/build/native" ROOT_DIR="${root}" \
     sh -eu "${tmp}/services.sh" > "${tmp}/output" 2>&1 || status=$?
   [ "$status" -eq 71 ] && [ "$(cat "${tmp}/calls")" -eq "$fail_at" ] || {
