@@ -72,7 +72,7 @@ KERNEL_BUILD=1 ./scripts/boot-native.sh
 | Layer | Choice | Notes |
 |-------|--------|-------|
 | Init | dinit | Parallel dependency graph, both modes |
-| Userland | toybox (838KB), oksh | Static musl. Desktop Alpenglowed currently uses an isolated glibc graphics path |
+| Userland | toybox (838KB), oksh | Static musl for the core. The x86_64 desktop and live installer share Cage’s dynamic musl runtime for Wayland and Vulkan. |
 | Package mgr | Oil | APK-compatible, standalone binary |
 | Kernel | Tracks kernel.org latest stable, CONFIG_RUST=y | Appliance kernels have CONFIG_MODULES off, so the out-of-tree `alpenglow_core.ko` (system/kernel-modules) is a separate artifact that they cannot load |
 | Kernel ctrl | kernelctl (Zig, 89KB) | Static, µs-scale startup |
@@ -149,10 +149,12 @@ These rows are old `BUILD_PROFILE` / `FAST=1` image boots on ultramarine (KVM, x
 
 Alpenglow historical rows were five-run medians on ultramarine with KVM, 4096MB RAM, 2 vCPU. Desktop used `BUILD_PROFILE=desktop KERNEL_PROFILE=desktop GRAPHICAL=1 GRAPHICS_BACKEND=software QEMU_DISPLAY=none` (223MB rootfs, 66MB zstd initramfs, 6.0MB kernel). Fedora / Manjaro / Ubuntu desktop rows were installed package-manager roots, not live ISOs.
 
-| Desktop graphics payload (historical) | Size | Includes |
+| Former Debian graphics payload (historical) | Size | Includes |
 |--------------------------|------|----------|
 | `GRAPHICS_BACKEND=software` | 175MB | lavapipe, LLVM, Z3 |
 | `GRAPHICS_BACKEND=hardware` | 69MB | Intel, virtio, nouveau, gfxstream ICDs; no lavapipe/LLVM/Z3 |
+
+The x86_64 desktop now shares Alpine libraries between Cage, Alpenglowed, the greeter and the live installer. `GRAPHICS_BACKEND=software` (default) uses Lavapipe. `hardware` selects Intel, Nouveau and virtio Vulkan drivers; Alpine does not supply the old Debian gfxstream driver. Neither bundle is part of the default `fast` image.
 
 Desktop runtime does not ship the system LLVM/Clang compiler toolchain; use `BUILD_PROFILE=standard` (the `standard` alias) for that. `COMPILER=inauguration` selects the `../inauguration` compiler track for compiler-capable images, but it does not remove lavapipe's Mesa LLVM dependency from the graphical runtime.
 

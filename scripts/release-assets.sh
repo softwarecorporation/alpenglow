@@ -126,8 +126,8 @@ sha256_file "${COMPRESSED_IMAGE}"
 LIVE_ROOT="${ROOT_DIR}/build/native/rootfs"
 sh "${ROOT_DIR}/scripts/stage-live-installer.sh" "${LIVE_ROOT}" "${COMPRESSED_IMAGE}" "${INSTALLER_DIR}/alpenglow-install" "${GUI_INSTALLER}"
 if [ -n "${GUI_INSTALLER}" ]; then
-  docker run --rm --platform linux/amd64 --network none -v "${LIVE_ROOT}:/live:ro" alpine:3.21 \
-    chroot /live /lib64/ld-linux-x86-64.so.2 --inhibit-cache --list /usr/bin/alpenglow-install-gui
+  docker run --rm --platform linux/amd64 --network none -v "${LIVE_ROOT}:/live:ro" alpine:3.23 \
+    chroot /live /lib/ld-musl-x86_64.so.1 --list /usr/bin/alpenglow-install-gui
 fi
 python3 "${ROOT_DIR}/scripts/check-release-architecture.py" "${ARCH}" "${LIVE_ROOT}" "${KERNEL}"
 initramfs_pack "${LIVE_ROOT}" "${INITRAMFS}"

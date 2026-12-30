@@ -12,7 +12,7 @@
 # Container is ALPENGLOW_ARTIFACT=oci|tar on potato, not a SKU.
 # Resolved by scripts/edition-resolve.sh (ALPENGLOW_EDITION or ALPENGLOW_ROLE, default potato).
 # Override session without changing the image: ALPENGLOW_SESSION=none|alpenglowed|sold|cage
-# GRAPHICAL=1 in boot-native.sh means the Alpenglowed/glibc graphics path, not "any GUI".
+# GRAPHICAL=1 in boot-native.sh selects Alpenglowed on Cage, not "any GUI".
 
 [editions.fast]
 build_profile = "minimal"

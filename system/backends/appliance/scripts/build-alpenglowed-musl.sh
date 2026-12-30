@@ -1,10 +1,9 @@
 #!/bin/sh
-# Build alpenglowed with glibc dynamic linking (not musl static).
+# Build alpenglowed and the optional greeter against Cage's Alpine runtime.
 # GPUI uses dlopen() for Wayland/Vulkan libs, which requires dynamic linking.
-# Uses Docker rust:latest (glibc) with wayland/xkbcommon dev packages.
 #
-# Usage: build-alpenglowed-glibc.sh <out-dir> [path-to-alpenglowed-repo] [potato|desktop|compositor]
-# Output: $OUT_DIR/alpenglowed-glibc/usr/bin/alpenglowed
+# Usage: build-alpenglowed-musl.sh <out-dir> [path-to-alpenglowed-repo] [potato|desktop|compositor]
+# Output: $OUT_DIR/alpenglowed-musl/usr/bin/alpenglowed
 # potato writes alpenglowed-lite (--no-default-features). desktop is cargo --release (full, no compositor).
 # compositor is experimental only and is not the image path.
 set -eu
@@ -36,18 +35,21 @@ if [ -z "${ALPENGLOWED_SRC}" ] || [ ! -d "${ALPENGLOWED_SRC}/src" ]; then
 fi
 
 ALPENGLOWED_SRC="$(CDPATH='' cd -- "${ALPENGLOWED_SRC}" && pwd)"
-mkdir -p "${OUT_DIR}/alpenglowed-glibc"
+rm -rf "${OUT_DIR}/alpenglowed-musl"
+mkdir -p "${OUT_DIR}/alpenglowed-musl"
 
-echo "→ Building alpenglowed (glibc, dynamic linking, ${SKU})..."
+echo "→ Building alpenglowed (dynamic musl, ${SKU})..."
 
 # The source may be somebody else's active checkout. Mount it read-only, then
 # build from a container-local copy: sed, Cargo.lock and target must never leak
 # back into the source tree. Do not copy host build artifacts or Git metadata.
 
-docker run --rm --platform linux/amd64 -e ALPENGLOW_SKU="${SKU}" -v "${ALPENGLOWED_SRC}:/src/alpenglowed:ro" -v "${OUT_DIR}/alpenglowed-glibc:/out" rust:latest sh -c '
+docker run --rm --platform linux/amd64 -e ALPENGLOW_SKU="${SKU}" \
+  -e ALPENGLOW_DESKTOP_FULL="${ALPENGLOW_DESKTOP_FULL:-1}" \
+  -v "${ALPENGLOWED_SRC}:/src/alpenglowed:ro" -v "${OUT_DIR}/alpenglowed-musl:/out" rust:alpine3.23 sh -c '
   set -e
-  apt-get update -qq 2>/dev/null
-  apt-get install -y -qq libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config 2>/dev/null >/dev/null
+  apk add --no-cache build-base pkgconf linux-headers wayland-dev libxkbcommon-dev libxkbcommon-x11 fontconfig-dev freetype-dev perl tar >/dev/null
+  export RUSTFLAGS="-C target-feature=-crt-static"
 
   mkdir -p /build/alpenglowed
   tar -C /src/alpenglowed --exclude=.git --exclude=target -cf /tmp/alpenglowed-src.tar .
@@ -58,29 +60,25 @@ docker run --rm --platform linux/amd64 -e ALPENGLOW_SKU="${SKU}" -v "${ALPENGLOW
   sed -i "s#crepuscularity-gpui = { path = \"../crepuscularity/crates/crepuscularity-gpui\", features = \\[\"wayland\"\\] }#crepuscularity-gpui = { version = \"0.5.0\", features = [\"wayland\"] }#g" Cargo.toml
   sed -i "s#crepuscularity-web = { path = \"../crepuscularity/crates/crepuscularity-web\" }#crepuscularity-web = \"0.4.11\"#" Cargo.toml
   sed -i "s#crepuscularity-gpui = { path = \"../../crepuscularity/crates/crepuscularity-gpui\", features = \\[\"wayland\"\\] }#crepuscularity-gpui = { version = \"0.5.0\", features = [\"wayland\"] }#" alpenglow-greeter/Cargo.toml
+  # The host must be able to remove even a partially built tree on the next run.
+  owner=$(stat -c "%u:%g" "/out")
+  trap "chown -R $owner /out" EXIT
+  mkdir -p /out/usr/bin
   case "${ALPENGLOW_SKU}" in
     potato|potatoes)
       cargo build --release --no-default-features
-      mkdir -p /out/usr/bin
-      cp target/release/alpenglowed /out/usr/bin/alpenglowed-lite
-      cp target/release/alpenglowed /out/usr/bin/alpenglowed
-      chmod 755 /out/usr/bin/alpenglowed-lite /out/usr/bin/alpenglowed
+      ln -s alpenglowed /out/usr/bin/alpenglowed-lite
       ;;
     compositor)
       cargo build --release --features compositor
-      mkdir -p /out/usr/bin
-      cp target/release/alpenglowed /out/usr/bin/
-      chmod 755 /out/usr/bin/alpenglowed
       ;;
     *)
       cargo build --release
-      mkdir -p /out/usr/bin
-      cp target/release/alpenglowed /out/usr/bin/
-      chmod 755 /out/usr/bin/alpenglowed
       ;;
   esac
-
-  echo "  alpenglowed: $(file /out/usr/bin/alpenglowed | cut -d, -f1-2)"
+  install -m 755 target/release/alpenglowed /out/usr/bin/
+  if [ "$ALPENGLOW_DESKTOP_FULL" = 1 ]; then
+    cargo build --release -p alpenglow-greeter
+    install -m 755 target/release/alpenglow-greeter /out/usr/bin/
+  fi
 '
-
-echo "  output: ${OUT_DIR}/alpenglowed-glibc/usr/bin/alpenglowed"

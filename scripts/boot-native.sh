@@ -346,9 +346,9 @@ fi
 
 # Build userspace services
 BUILD_SERVICES="${BUILD_SERVICES:-0}"
-if [ "${BUILD_SERVICES}" = "1" ] && [ "${GRAPHICAL}" = "1" ]; then
+if [ "${GRAPHICAL}" = "1" ]; then
   # Keep iwd, greetd and the kiosk compositor on the same Alpine musl runtime.
-  sh "${BACKEND_DIR}/scripts/build-cage.sh" "${OUT_DIR}"
+  GRAPHICS_BACKEND="${GRAPHICS_BACKEND}" sh "${BACKEND_DIR}/scripts/build-cage.sh" "${OUT_DIR}"
 fi
 
 # Network services the edition's world file asks for (editions.toml
@@ -455,22 +455,10 @@ if world_has sdhcp; then
   fi
 fi
 
-# Graphical builds: alpenglowed (glibc) + graphics libs
+# Graphical builds: build GPUI clients together so they share Cargo dependencies.
 if [ "${GRAPHICAL}" = "1" ]; then
-  echo "→ Building graphical stack (alpenglowed + graphics libs)..."
-
-  # alpenglowed with glibc dynamic linking
-  ALPENGLOWED_GLIBC_BIN="${OUT_DIR}/alpenglowed-glibc/usr/bin/alpenglowed"
-  sh "${BACKEND_DIR}/scripts/build-alpenglowed-glibc.sh" "${OUT_DIR}" "${ROOT_DIR}/../alpenglowed" "${ALPENGLOW_SKU:-desktop}"
-  echo "  alpenglowed: ${ALPENGLOWED_GLIBC_BIN}"
-
-  # glibc Mesa/Vulkan/EGL libs from Debian
-  # GPUI enables X11 xkb support; rebuild caches that predate those libraries.
-  if [ ! -f "${OUT_DIR}/glibc-libs/lib/x86_64-linux-gnu/libvulkan.so.1" ] || [ "$(cat "${OUT_DIR}/glibc-libs/.graphics-backend" 2>/dev/null || true)" != "${GRAPHICS_BACKEND}" ] ||
-     [ ! -f "${OUT_DIR}/glibc-libs/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0" ] || [ ! -f "${OUT_DIR}/glibc-libs/lib/x86_64-linux-gnu/libxcb-xkb.so.1" ]; then
-    sh "${BACKEND_DIR}/scripts/install-graphics-libs.sh" "${OUT_DIR}" "${GRAPHICS_BACKEND}"
-  fi
-  echo "  graphics libs: ${OUT_DIR}/glibc-libs (${GRAPHICS_BACKEND})"
+  ALPENGLOW_DESKTOP_FULL="${ALPENGLOW_DESKTOP_FULL}" sh "${BACKEND_DIR}/scripts/build-alpenglowed-musl.sh" \
+    "${OUT_DIR}" "${ROOT_DIR}/../alpenglowed" "${ALPENGLOW_SKU:-desktop}"
 fi
 
 # Compose rootfs
@@ -522,86 +510,11 @@ if [ "${GRAPHICAL}" = 1 ]; then
   cp "${OUT_DIR}/dinit-install/sbin/shutdown" "${ROOTFS_DIR}/sbin/shutdown"
 fi
 
-# Desktop-path services (if built via BUILD_SERVICES=1). Network services
-# (dropbear, chrony, dnsmasq, sdhcp) are installed by assemble_rootfs_config.
-if [ "${BUILD_SERVICES}" = "1" ] && [ "${GRAPHICAL}" = "1" ]; then
-  # Merge before usrmerge turns /lib and /sbin into links and dinit filters services.
-  cp -R "${OUT_DIR}/cage/." "${ROOTFS_DIR}/"
-fi
-
-# Graphical stack: alpenglowed (glibc) + isolated libs
-# Installed before BOOT_SERVICES so availability checks work
+# Merge before usrmerge turns /lib and /sbin into links and dinit filters services.
+# Cage, Alpenglowed and the greeter use the same musl graphics runtime.
 if [ "${GRAPHICAL}" = "1" ]; then
-  ALPENGLOWED_GLIBC_BIN="${OUT_DIR}/alpenglowed-glibc/usr/bin/alpenglowed"
-  if [ -f "${ALPENGLOWED_GLIBC_BIN}" ]; then
-    mkdir -p "${ROOTFS_DIR}/usr/bin"
-    cp "${ALPENGLOWED_GLIBC_BIN}" "${ROOTFS_DIR}/usr/bin/alpenglowed-bin"
-    chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglowed-bin"
-    if [ -f "${OUT_DIR}/alpenglowed-glibc/usr/bin/alpenglowed-lite" ]; then
-      cp "${OUT_DIR}/alpenglowed-glibc/usr/bin/alpenglowed-lite" "${ROOTFS_DIR}/usr/bin/alpenglowed-lite"
-      chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglowed-lite"
-    fi
-  fi
-
-  GREETER_GLIBC_BIN=""
-  if [ "${ALPENGLOW_DESKTOP_FULL}" = "1" ]; then
-    GREETER_GLIBC_BIN="${OUT_DIR}/alpenglow-greeter-glibc/usr/bin/alpenglow-greeter"
-    if [ ! -f "${GREETER_GLIBC_BIN}" ] && [ -d "${ROOT_DIR}/../alpenglowed/alpenglow-greeter" ]; then
-      sh "${BACKEND_DIR}/scripts/build-alpenglow-greeter-glibc.sh" "${OUT_DIR}" "${ROOT_DIR}/../alpenglowed"
-    fi
-  fi
-  if [ -n "${GREETER_GLIBC_BIN}" ] && [ -f "${GREETER_GLIBC_BIN}" ]; then
-    cp "${GREETER_GLIBC_BIN}" "${ROOTFS_DIR}/usr/bin/alpenglow-greeter-bin"
-    chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglow-greeter-bin"
-  fi
-
-  if [ -d "${OUT_DIR}/glibc-libs" ]; then
-    mkdir -p "${ROOTFS_DIR}/lib/x86_64-linux-gnu" "${ROOTFS_DIR}/lib64"
-    cp "${OUT_DIR}/glibc-libs/lib/x86_64-linux-gnu/"lib*.so* "${ROOTFS_DIR}/lib/x86_64-linux-gnu/" 2>/dev/null || true
-    cp "${OUT_DIR}/glibc-libs/lib64/ld-linux-x86-64.so.2" "${ROOTFS_DIR}/lib64/" 2>/dev/null || true
-    if [ -d "${OUT_DIR}/glibc-libs/usr/lib/x86_64-linux-gnu/dri" ]; then
-      mkdir -p "${ROOTFS_DIR}/usr/lib/x86_64-linux-gnu/dri"
-      cp "${OUT_DIR}/glibc-libs/usr/lib/x86_64-linux-gnu/dri/"*.so "${ROOTFS_DIR}/usr/lib/x86_64-linux-gnu/dri/" 2>/dev/null || true
-    fi
-    if [ -d "${OUT_DIR}/glibc-libs/usr/share/vulkan/icd.d" ]; then
-      mkdir -p "${ROOTFS_DIR}/usr/share/vulkan/icd.d"
-      cp "${OUT_DIR}/glibc-libs/usr/share/vulkan/icd.d/"*.json "${ROOTFS_DIR}/usr/share/vulkan/icd.d/" 2>/dev/null || true
-    fi
-  fi
-
-  if [ "${GRAPHICS_BACKEND}" = "software" ]; then
-    cat > "${ROOTFS_DIR}/usr/bin/alpenglowed-run.sh" << 'ALPWRAP'
-#!/bin/sh
-export LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
-export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
-export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
-export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
-exec /usr/bin/alpenglowed-bin "$@"
-ALPWRAP
-    cat > "${ROOTFS_DIR}/usr/bin/alpenglow-greeter-run.sh" << 'GWRAP'
-#!/bin/sh
-export LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
-export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
-export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
-export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
-exec /usr/bin/alpenglow-greeter-bin "$@"
-GWRAP
-  else
-    cat > "${ROOTFS_DIR}/usr/bin/alpenglowed-run.sh" << 'ALPWRAP'
-#!/bin/sh
-export LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
-export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
-exec /usr/bin/alpenglowed-bin "$@"
-ALPWRAP
-    cat > "${ROOTFS_DIR}/usr/bin/alpenglow-greeter-run.sh" << 'GWRAP'
-#!/bin/sh
-export LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
-export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
-exec /usr/bin/alpenglow-greeter-bin "$@"
-GWRAP
-  fi
-  chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglowed-run.sh"
-  chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglow-greeter-run.sh"
+  cp -R "${OUT_DIR}/cage/." "${ROOTFS_DIR}/"
+  cp -R "${OUT_DIR}/alpenglowed-musl/." "${ROOTFS_DIR}/"
 elif [ "${BUILD_PROFILE}" != minimal ]; then
   target_alpenglowed() {
     [ -x "$1" ] && file -Lb "$1" | grep -q "^ELF 64-bit LSB .*${ELF_MACHINE}"
@@ -668,6 +581,15 @@ if [ "${FAST}" != "1" ]; then
   cp "${OUT_DIR}/libgcc_s.so.1" "${ROOTFS_DIR}/lib/libgcc_s.so.1"
   docker run --rm --platform "${DOCKER_PLATFORM}" -v "${ROOTFS_DIR}:/rootfs" alpine:3.23 \
     chroot /rootfs /usr/local/bin/oil --version
+fi
+
+if [ "${GRAPHICAL}" = 1 ]; then
+  docker run --rm --platform linux/amd64 --network none -v "${ROOTFS_DIR}:/rootfs:ro" \
+    -e ALPENGLOW_DESKTOP_FULL="${ALPENGLOW_DESKTOP_FULL}" alpine:3.23 sh -ec '
+      chroot /rootfs /lib/ld-musl-x86_64.so.1 --list /usr/bin/alpenglowed
+      if [ "$ALPENGLOW_DESKTOP_FULL" = 1 ]; then
+        chroot /rootfs /lib/ld-musl-x86_64.so.1 --list /usr/bin/alpenglow-greeter
+      fi'
 fi
 
 # Normalize the generated Toybox shell scripts to the shell shipped as /bin/sh.

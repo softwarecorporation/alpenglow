@@ -1,5 +1,5 @@
 #!/bin/sh
-# The glibc alpenglowed/greeter builds must not change the sibling checkout
+# The musl alpenglowed/greeter builds must not change the sibling checkout
 # they read. Runs each build script against a fake alpenglowed tree (old-style
 # path deps, so any manifest sed would match) with a stand-in `docker` that
 # executes the container script on the host, mapping each -v mount to its host
@@ -35,7 +35,8 @@ snapshot > "${tmp}/before"
 
 bin="${tmp}/bin"
 mkdir -p "${bin}"
-for t in apt-get file; do printf '#!/bin/sh\nexit 0\n' > "${bin}/${t}"; chmod 755 "${bin}/${t}"; done
+printf '#!/bin/sh\nexit 0\n' > "${bin}/apk"
+chmod 755 "${bin}/apk"
 # cargo: refreshes the lockfile and writes the binary where cargo would.
 cat > "${bin}/cargo" << 'EOF'
 #!/bin/sh
@@ -56,6 +57,11 @@ if [ "${1:-}" = -i ]; then shift; exec /usr/bin/sed -i '' "$@"; fi
 exec /usr/bin/sed "$@"
 EOF
   chmod 755 "${bin}/sed"
+fi
+# The container uses BusyBox stat, while macOS uses BSD stat.
+if ! stat -c '%u:%g' "${tmp}" >/dev/null 2>&1; then
+  printf '%s\n' '#!/bin/sh' 'exec /usr/bin/stat -f "%u:%g" "$3"' > "${bin}/stat"
+  chmod 755 "${bin}/stat"
 fi
 # docker run [--rm] [--platform P] [-e K=V] [-v H:C[:ro]]... IMAGE sh -c SCRIPT
 cat > "${bin}/docker" << 'EOF'
@@ -87,11 +93,11 @@ exec sh -c "${script}"
 EOF
 chmod 755 "${bin}/cargo" "${bin}/docker"
 
+out="${tmp}/out"
 run_build() {
   name="$1"; script="$2"; failure="${3:-0}"
   root="${tmp}/root-${name}"
   mkdir -p "${root}"
-  out="${tmp}/out-${name}"
   status=0
   PATH="${bin}:${PATH}" FAKE_DOCKER_ROOT="${root}" FAIL_CARGO="${failure}" \
     sh "${script}" "${out}" "${src}" > "${tmp}/${name}.log" 2>&1 || status=$?
@@ -108,11 +114,14 @@ run_build() {
   grep -q ':ro$' "${root}/source-mount" || fail "${name}: source mount is writable"
 }
 
-run_build shell "${SCRIPTS}/build-alpenglowed-glibc.sh"
-[ -f "${tmp}/out-shell/alpenglowed-glibc/usr/bin/alpenglowed" ] || fail "shell: no binary produced"
-run_build greeter "${SCRIPTS}/build-alpenglow-greeter-glibc.sh"
-[ -f "${tmp}/out-greeter/alpenglow-greeter-glibc/usr/bin/alpenglow-greeter" ] || fail "greeter: no binary produced"
-run_build shell-failure "${SCRIPTS}/build-alpenglowed-glibc.sh" 1
-run_build greeter-failure "${SCRIPTS}/build-alpenglow-greeter-glibc.sh" 1
+export ALPENGLOW_DESKTOP_FULL=1
+run_build shell "${SCRIPTS}/build-alpenglowed-musl.sh"
+[ -f "${out}/alpenglowed-musl/usr/bin/alpenglowed" ] || fail "shell: no binary produced"
+[ -f "${out}/alpenglowed-musl/usr/bin/alpenglow-greeter" ] || fail "greeter: no binary produced"
+(ALPENGLOW_DESKTOP_FULL=0 run_build lite "${SCRIPTS}/build-alpenglowed-musl.sh")
+[ ! -e "${out}/alpenglowed-musl/usr/bin/alpenglow-greeter" ] || fail "unexpected greeter"
+run_build shell-failure "${SCRIPTS}/build-alpenglowed-musl.sh" 1
+run_build retry "${SCRIPTS}/build-alpenglowed-musl.sh"
+[ -f "${out}/alpenglowed-musl/usr/bin/alpenglow-greeter" ] || fail "retry: no greeter produced"
 
 printf 'test-alpenglowed-build-readonly: ok\n'
