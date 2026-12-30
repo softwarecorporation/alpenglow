@@ -1,0 +1,35 @@
+name: Fast x86 boot
+
+on:
+  pull_request:
+    paths:
+      - system/backends/appliance/kernel/fast.config
+      - system/backends/appliance/scripts/build-kernel-fast.sh
+      - .github/workflows/fast-boot.yml
+
+permissions:
+  contents: read
+
+jobs:
+  boot:
+    runs-on: ubuntu-latest
+    env:
+      ALPENGLOW_ARCH: x86_64
+      ALPENGLOW_EDITION: fast
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Install release tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cpio dosfstools gdisk kpartx lz4 mtools ovmf qemu-system-x86 qemu-utils xorriso zstd
+          sudo install -m 755 scripts/release-mkfs-bcachefs.sh /usr/local/bin/mkfs.bcachefs
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build Fast and boot with SeaBIOS and OVMF
+        run: |
+          sh scripts/release-assets.sh validation
+          sh scripts/test-release-x86-boot.sh build/release/assets/alpenglow-validation-fast-x86_64.img.zst
