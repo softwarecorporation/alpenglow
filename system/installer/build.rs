@@ -21,6 +21,7 @@ fn native_search_dirs() -> Vec<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
     let gui = std::env::var_os("CARGO_FEATURE_GUI").is_some();
     let linux_musl = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl");
@@ -31,7 +32,8 @@ fn main() {
         let crt_static = std::env::var("CARGO_CFG_TARGET_FEATURE")
             .map(|features| features.split(',').any(|feature| feature == "crt-static"))
             .unwrap_or(false);
-        if !crt_static {
+        let linker = PathBuf::from(std::env::var_os("RUSTC_LINKER").unwrap_or_default());
+        if !crt_static && (linker.ends_with("rust-lld") || linker.ends_with("ld.lld")) {
             let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
             println!("cargo:rustc-link-arg-bins=--dynamic-linker=/lib/ld-musl-{arch}.so.1");
             // `-L native=<sysroot>/usr/lib` comes from RUSTFLAGS; musl-dev ships Scrt1.o there.
