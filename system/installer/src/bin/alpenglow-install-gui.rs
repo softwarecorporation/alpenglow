@@ -366,10 +366,23 @@ fn main() {
         }
 
         fn restart(&mut self, cx: &mut gpui::Context<Self>) {
-            if let Err(err) = std::process::Command::new("reboot").spawn() {
-                self.status = format!("Could not restart: {err}. Restart the computer manually.");
-                cx.notify();
-            }
+            // Toybox reboot sends SIGTERM, which tells dinit to halt. SIGINT requests
+            // an orderly reboot through dinit's normal service and disk shutdown.
+            let request = fs::read_link("/proc/1/exe").and_then(|init| {
+                if !init.ends_with("dinit") {
+                    return Err(std::io::Error::other("PID 1 is not dinit"));
+                }
+                std::process::Command::new("/bin/kill")
+                    .args(["-INT", "1"])
+                    .status()
+            });
+            let reason = match request {
+                Ok(status) if status.success() => return,
+                Ok(status) => status.to_string(),
+                Err(err) => err.to_string(),
+            };
+            self.status = format!("Could not restart: {reason}. Restart the computer manually.");
+            cx.notify();
         }
     }
 

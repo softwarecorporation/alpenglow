@@ -12,7 +12,7 @@ KERNEL="${OUT_DIR}/vmlinuz-${EDITION}"
 CID=""
 
 case "${EDITION}" in
-  desktop|desktop-full) PACKAGES="dinit eudev eudev-hwids libinput-udev cage seatd foot xwayland font-dejavu fontconfig mesa-dri-gallium mesa-vulkan-swrast vulkan-loader libxkbcommon libxkbcommon-x11 wayland wayland-libs-client pipewire wireplumber alsa-lib alsa-utils iwd dropbear chrony dnsmasq curl ca-certificates zstd" ;;
+  desktop|desktop-full) PACKAGES="dinit dinit-shutdown eudev eudev-hwids libinput-udev cage seatd foot xwayland font-dejavu fontconfig mesa-dri-gallium mesa-vulkan-swrast vulkan-loader libxkbcommon libxkbcommon-x11 wayland wayland-libs-client pipewire wireplumber alsa-lib alsa-utils iwd dropbear chrony dnsmasq curl ca-certificates zstd" ;;
   *) echo "usage: $0 [desktop]" >&2; exit 1 ;;
 esac
 

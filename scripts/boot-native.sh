@@ -181,7 +181,9 @@ build_dinit() {
 
 [ -f "${OUT_DIR}/toybox" ] || build_toybox
 [ -f "${OUT_DIR}/state-tools/busybox" ] && [ -f "${OUT_DIR}/state-tools/blkid" ] && [ -f "${OUT_DIR}/state-tools/lib/ld-musl-${ARCH}.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libblkid.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libeconf.so.0" ] || build_state_tools
-[ -f "${OUT_DIR}/dinit" ] || build_dinit
+if [ ! -f "${OUT_DIR}/dinit" ] || { [ "${GRAPHICAL}" = 1 ] && [ ! -x "${OUT_DIR}/dinit-install/sbin/shutdown" ]; }; then
+  build_dinit
+fi
 . "${ROOT_DIR}/scripts/lib/toybox-safety.sh"
 # The host may be macOS. Inspect the target binary once, then reuse the exact
 # applet list for both the safety gate and service selection.
@@ -514,6 +516,10 @@ elif [ -f "${OUT_DIR}/dinit/dinit" ]; then
 fi
 if [ "${FAST}" != "1" ] && [ -f "${OUT_DIR}/dinit-install/sbin/dinitctl" ]; then
   cp "${OUT_DIR}/dinit-install/sbin/dinitctl" "${ROOTFS_DIR}/sbin/"
+fi
+if [ "${GRAPHICAL}" = 1 ]; then
+  # After stopping services, dinit execs its own shutdown --system -r to sync and reboot.
+  cp "${OUT_DIR}/dinit-install/sbin/shutdown" "${ROOTFS_DIR}/sbin/shutdown"
 fi
 
 # Desktop-path services (if built via BUILD_SERVICES=1). Network services
