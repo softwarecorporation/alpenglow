@@ -625,14 +625,6 @@ export LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
 export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
 export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
-if [ -f /run/alpenglow/alpenglow.img.zst ]; then
-  export ALPENGLOWED_INSTALLER_SOURCE=/run/alpenglow/alpenglow.img.zst
-fi
-if [ -z "${ALPENGLOWED_INSTALLER_TARGET:-}" ]; then
-  for dev in /dev/vda /dev/sda /dev/nvme0n1 /dev/mmcblk0; do
-    [ -b "$dev" ] && { export ALPENGLOWED_INSTALLER_TARGET="$dev"; break; }
-  done
-fi
 if command -v cage >/dev/null 2>&1; then
   exec cage -- /usr/bin/alpenglowed-bin --role=desktop "$@"
 fi
@@ -651,14 +643,6 @@ GWRAP
 #!/bin/sh
 export LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
 export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
-if [ -f /run/alpenglow/alpenglow.img.zst ]; then
-  export ALPENGLOWED_INSTALLER_SOURCE=/run/alpenglow/alpenglow.img.zst
-fi
-if [ -z "${ALPENGLOWED_INSTALLER_TARGET:-}" ]; then
-  for dev in /dev/vda /dev/sda /dev/nvme0n1 /dev/mmcblk0; do
-    [ -b "$dev" ] && { export ALPENGLOWED_INSTALLER_TARGET="$dev"; break; }
-  done
-fi
 if command -v cage >/dev/null 2>&1; then
   exec cage -- /usr/bin/alpenglowed-bin --role=desktop "$@"
 fi

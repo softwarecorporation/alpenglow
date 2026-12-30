@@ -163,8 +163,10 @@ fi
 /bin/toybox mkdir -p /state
 # Try to mount state partition (if available)
 state_dev=""
+live=0
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
+    alpenglow.live=1) live=1 ;;
     alpenglow.state=LABEL=*) state_dev="/dev/disk/by-label/${arg#alpenglow.state=LABEL=}" ;;
     alpenglow.state=*) state_dev="${arg#alpenglow.state=}" ;;
   esac
@@ -172,7 +174,7 @@ done
 if [ -z "$state_dev" ]; then
   state_dev="/dev/disk/by-label/alpenglow-state"
 fi
-if [ -b "$state_dev" ]; then
+if [ "$live" = 0 ] && [ -b "$state_dev" ]; then
   /bin/toybox mount -t bcachefs -o rw,nosuid,nodev "$state_dev" /state 2>/dev/null && echo "Mounted state: $state_dev"
 fi
 echo ""

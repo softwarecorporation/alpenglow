@@ -24,13 +24,27 @@ printf '%s\n' "${init}" | awk '
   /mount -t tmpfs .*\/dev\/shm/ { mountshm=NR }
   END { exit !(dev && dev < pts && pts < mountpts && dev < shm && shm < mountshm) }
 ' || fail 'devpts or shared memory setup missing or ordered incorrectly'
-udevd="$(extract etc/dinit.d/udevd)"
-coldplug="$(extract etc/dinit.d/udev-coldplug)"
-desktop="$(extract etc/dinit.d/desktop)"
-printf '%s\n' "${udevd}" | grep -q '^command = /sbin/udevd$' || fail 'udevd is not supervised in foreground'
-printf '%s\n' "${coldplug}" | grep -q '^depends-on = udevd$' || fail 'coldplug does not depend on udevd'
-printf '%s\n' "${desktop}" | grep -q '^depends-on = udev-coldplug$' || fail 'desktop does not wait for coldplug'
-coldplug_script="$(extract usr/local/bin/udev-coldplug)"
-printf '%s\n' "${coldplug_script}" | grep -q 'udevadm trigger' || fail 'coldplug trigger missing'
-printf '%s\n' "${coldplug_script}" | grep -q 'udevadm settle' || fail 'coldplug settle missing'
+root=$(mktemp -d)
+trap 'rm -rf "${root}"' EXIT INT TERM
+units="${root}/etc/dinit.d"
+mkdir -p "${units}/boot.d" "${root}/usr/local/bin"
+extract etc/dinit.d/boot > "${units}/boot"
+sh "${ROOT_DIR}/scripts/lib/desktop-services.sh" "${root}"
+grep -qx 'command = /sbin/udevd' "${units}/udevd" || fail 'udevd is not supervised in foreground'
+grep -qx 'depends-on = udevd' "${units}/udev-coldplug" || fail 'coldplug does not depend on udevd'
+grep -qx 'depends-on = udev-coldplug' "${units}/desktop" || fail 'desktop does not wait for coldplug'
+grep -q 'udevadm trigger' "${root}/usr/local/bin/udev-coldplug" || fail 'coldplug trigger missing'
+grep -q 'udevadm settle' "${root}/usr/local/bin/udev-coldplug" || fail 'coldplug settle missing'
+if grep -q 'live-installer' "${units}/desktop"; then fail 'installed desktop starts the installer'; fi
+for bin in usr/bin/cage usr/bin/seatd sbin/udevd bin/udevadm; do
+  mkdir -p "${root}/${bin%/*}"
+  printf '#!/bin/sh\n' > "${root}/${bin}"
+  chmod 755 "${root}/${bin}"
+done
+ln -s /bin/udevadm "${root}/sbin/udevadm"
+sh "${ROOT_DIR}/scripts/stage-live-installer.sh" "${root}" "$0" "${root}/usr/bin/cage" "${root}/usr/bin/cage"
+grep -qx 'depends-on = live-installer' "${units}/desktop" || fail 'desktop can start without an image'
+if grep -q mount-filesystems "${units}/live-installer"; then fail 'ARM desktop has no mount unit'; fi
+grep -qx 'exec /usr/bin/cage -- /usr/bin/alpenglow-install-gui /run/alpenglow/alpenglow.img.zst' \
+  "${root}/usr/local/bin/start-desktop" || fail 'expected only the installer image, no preset destination'
 echo 'aarch64 desktop boot contract: OK'

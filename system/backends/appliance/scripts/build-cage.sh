@@ -12,25 +12,27 @@ echo "→ Fetching cage + musl deps from Alpine 3.21..."
 
 docker run --rm --platform linux/amd64 -v "${OUT_DIR}/cage:/out" alpine:3.21 sh -c '
   set -e
-  apk add --no-cache cage seatd 2>/dev/null >/dev/null
+  apk add --no-cache cage seatd eudev eudev-hwids libinput-udev xkeyboard-config font-dejavu >/dev/null
 
   # Copy binaries
-  mkdir -p /out/usr/bin
-  cp /usr/bin/cage /out/usr/bin/
-  cp /usr/bin/seatd /out/usr/bin/ 2>/dev/null || true
+  mkdir -p /out/usr/bin /out/sbin /out/usr/share /out/usr/lib /out/etc
+  cp /usr/bin/cage /usr/bin/seatd /out/usr/bin/
+  cp -L /sbin/udevd /sbin/udevadm /out/sbin/
+  cp -R /usr/lib/udev /out/usr/lib/
+  cp -R /usr/share/X11 /usr/share/fonts /usr/share/libinput /out/usr/share/
+  cp -R /etc/fonts /etc/udev /out/etc/
   cp /usr/bin/seatd-launch /out/usr/bin/ 2>/dev/null || true
 
   # Copy all runtime shared libs from /usr/lib
-  mkdir -p /out/usr/lib
   copy_deps() {
     for bin in "$@"; do
       [ -e "$bin" ] || continue
       ldd "$bin" 2>/dev/null | awk "{print \$3}" | grep "^/" | while read dep; do
-        cp -a "$dep" /out/usr/lib/ 2>/dev/null || true
+        cp -L "$dep" /out/usr/lib/
       done
     done
   }
-  copy_deps /usr/bin/cage /usr/bin/seatd /usr/bin/seatd-launch
+  copy_deps /usr/bin/cage /usr/bin/seatd /usr/bin/seatd-launch /sbin/udevd /sbin/udevadm /usr/lib/udev/*_id
 
   # Copy DRI drivers
   if [ "${CAGE_MESA:-0}" = "1" ]; then
@@ -53,6 +55,9 @@ docker run --rm --platform linux/amd64 -v "${OUT_DIR}/cage:/out" alpine:3.21 sh 
   # Copy musl dynamic linker (Alpine 3.21 is already usrmerged: /lib -> usr/lib)
   mkdir -p /out/lib
   cp /usr/lib/ld-musl-x86_64.so.1 /out/lib/ 2>/dev/null || cp /lib/ld-musl-x86_64.so.1 /out/lib/
+  for bin in /usr/bin/cage /usr/bin/seatd /sbin/udevd /sbin/udevadm; do
+    chroot /out /lib/ld-musl-x86_64.so.1 --list "$bin" >/dev/null
+  done
 
   echo "  cage: $(ls -la /out/usr/bin/cage | awk "{print \$5}") bytes"
   echo "  libs: $(ls /out/usr/lib/lib*.so* 2>/dev/null | wc -l) files"

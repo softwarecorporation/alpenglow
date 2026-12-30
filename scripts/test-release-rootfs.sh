@@ -91,6 +91,45 @@ for edition in potato internet; do
     fail "${edition}: packaging applets enabled extra services"
 done
 
+# Exercise the actual live service command after replacing /run with an empty tree.
+printf 'compressed disk fixture\n' > "${tmp}/image"
+stub "${tmp}/cli"
+stub "${tmp}/gui"
+for edition in potato desktop; do
+  live="${tmp}/live-${edition}"
+  cp -R "${tmp}/release-${edition}/rootfs" "${live}"
+  units="${live}/etc/dinit.d"
+  gui=''
+  if [ "${edition}" = desktop ]; then
+    gui="${tmp}/gui"
+    for exe in usr/bin/seatd sbin/udevd sbin/udevadm; do stub "${live}/${exe}"; done
+    if sh "${REPO_ROOT}/scripts/stage-live-installer.sh" "${live}" "${tmp}/image" "${tmp}/cli" "${gui}" 2>"${tmp}/err"; then
+      fail 'live desktop accepted missing cage'
+    fi
+    grep -q 'usr/bin/cage' "${tmp}/err" || fail 'wrong missing-runtime error'
+    stub "${live}/usr/bin/cage"
+    printf 'depends-on = greetd\nwaits-for = alpenglowed\n' >> "${units}/boot"
+    ln -sf ../greetd "${units}/boot.d/greetd"
+  fi
+  sh "${REPO_ROOT}/scripts/stage-live-installer.sh" "${live}" "${tmp}/image" "${tmp}/cli" "${gui}"
+  grep -qx 'depends-on = live-installer' "${units}/shell-ttyS0"
+  grep -qx 'depends-on = mount-filesystems' "${units}/live-installer"
+  mkdir "${live}/run-after-mount"
+  sed -n 's|^command = /bin/sh -ec "\(.*\)"$|\1|p' "${units}/live-installer" |
+    sed 's|/run/|./run-after-mount/|g; s|/usr/share/|./../../usr/share/|g' > "${tmp}/link-image"
+  (cd "${live}" && sh -e "${tmp}/link-image")
+  cmp "${tmp}/image" "${live}/run-after-mount/alpenglow/alpenglow.img.zst"
+  if [ "${edition}" = desktop ]; then
+    grep -qx 'waits-for = desktop' "${units}/boot"
+    grep -qx 'depends-on = live-installer' "${units}/desktop"
+    grep -qx 'depends-on = mount-filesystems' "${units}/seatd"
+    ! grep -Eq '= (greetd|alpenglowed)$' "${units}/boot" || fail 'competing desktop service on live media'
+    [ ! -L "${units}/boot.d/greetd" ] || fail 'live boot.d starts greetd'
+  else
+    [ ! -e "${live}/usr/bin/alpenglow-install-gui" ] || fail 'appliance shipped GUI'
+  fi
+done
+
 # An inactive applet can resolve on the build host but not inside the image.
 out="${tmp}/release-potato"
 ln -sf "${out}/alpenglow-ctl/bin/alpenglow-ctl" "${out}/rootfs/usr/local/bin/alpenglow-netd"

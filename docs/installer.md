@@ -16,6 +16,10 @@ Back and Quit are hidden while the image is being written.
 
 The look is the repo's near-black mono theme with a slight Dracula accent.
 
+The x86_64 and aarch64 desktop live ISOs start the wizard in Cage. The live boot service
+links the packaged disk image to `/run/alpenglow/alpenglow.img.zst` after mounting `/run`.
+The installed system starts its normal desktop without the live image or wizard.
+
 ## Safety
 
 - **Choose a whole disk in the GUI.** A command-line target cannot preselect a disk. The installer
@@ -54,5 +58,6 @@ disk on **Disk** and type its name on **Summary**. The GUI does not list loop de
 
 In CI, `rust-core` checks disk safety on disposable loop devices. `installer-gui` builds
 and tests the GUI and checks the libraries in the live image. `installer-gui-aarch64` tests
-the musl build under a headless compositor. `installer-gui-aarch64-qemu` boots the aarch64
-desktop kernel and runs the GUI.
+the musl build under a headless compositor. The desktop QEMU workflow boots each architecture's
+disk and live ISO under UEFI. It checks the live screenshot for the installer welcome page
+and saves both guests' serial logs. The boot check does not write to an installation target.
