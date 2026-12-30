@@ -70,68 +70,96 @@ else
   fi
 fi
 
+desktop_executables() {
+  for exe do
+    [ -f "${ROOTFS}${exe}" ] && [ -s "${ROOTFS}${exe}" ] && [ -x "${ROOTFS}${exe}" ] ||
+      problem "missing or non-executable desktop payload: ${exe}"
+  done
+}
+# PAM modules and D-Bus policy are loaded at runtime, not by the ELF loader.
+desktop_runtime_files() {
+  for file do
+    [ -f "${ROOTFS}${file}" ] && [ -s "${ROOTFS}${file}" ] || problem "missing desktop runtime file: ${file}"
+  done
+}
+desktop_command() {
+  grep -Fqx "command = $2" "${units}/$1" || problem "$1 must run $2"
+}
+desktop_dependencies() {
+  for edge do
+    [ -s "${units}/${edge#*:}" ] && grep -Fqx "depends-on = ${edge#*:}" "${units}/${edge%:*}" ||
+      problem "${edge%:*} must depend on ${edge#*:}"
+  done
+}
+locked_accounts() {
+  for account do
+    awk -F: -v name="${account}" '$1 == name { count++; locked = $2 == "!" } END { exit !(count == 1 && locked) }' \
+      "${ROOTFS}/etc/shadow" || problem "${account} must ship locked"
+  done
+}
+
 # The x86 desktop disk is packed before the live wizard takes over the seat.
 # Check the final graph: the native assembler skips unavailable optional units.
 arch="${KERNEL_ARCH:-${ALPENGLOW_ARCH:-x86_64}}"
-check_greetd=0
+session_service=""
 if [ "${ALPENGLOW_SKU}" = desktop ] && [ "${ALPENGLOW_DESKTOP_FULL:-1}" = 1 ] &&
    [ "${ARTIFACT:-image}" = image ] && { [ "${arch}" = x86_64 ] || [ "${arch}" = amd64 ]; }; then
   units="${ROOTFS}/etc/dinit.d"
+  case "${SESSION:-alpenglowed}" in
+    alpenglowed) session_service=greetd ;;
+    cage|sold) session_service="${SESSION}" ;;
+  esac
   for svc in iwd shell-ttyS0; do
     boot_has "${svc}" || problem "${svc} is not started at boot"
   done
-  for svc in live-installer desktop alpenglowed alpenglowed-lite alpenglow-session foot cage sold; do
-    case "${SESSION:-alpenglowed}:${svc}" in cage:cage|sold:sold) continue ;; esac
+  for svc in live-installer desktop alpenglowed alpenglowed-lite alpenglow-session foot greetd cage sold; do
+    [ "${svc}" != "${session_service}" ] || continue
     boot_has "${svc}" && problem "installed desktop must not start ${svc}"
   done
   grep -q '^command = /bin/toybox getty -L -l /usr/local/bin/alpenglow-login 115200 ttyS0 ' "${units}/shell-ttyS0" ||
     problem 'shell-ttyS0 must use the first-login wrapper'
-  if [ "${SESSION:-alpenglowed}" = alpenglowed ]; then
-    check_greetd=1
-  elif boot_has greetd; then
-    problem "${SESSION} session must not start greetd"
+
+  # The live GUI reuses Cage, seatd, udev and both loaders even with SESSION=none.
+  desktop_executables /usr/bin/cage /usr/bin/seatd /sbin/udevd /sbin/udevadm \
+    /usr/bin/dbus-daemon /usr/bin/dbus-uuidgen /usr/libexec/iwd /usr/local/bin/alpenglow-login \
+    /usr/local/bin/alpenglow-role-publish /usr/local/bin/mount-state.sh \
+    /lib/ld-musl-x86_64.so.1 /lib64/ld-linux-x86-64.so.2
+  desktop_runtime_files /etc/dbus-1/system.conf /usr/share/dbus-1/system.conf /usr/share/dbus-1/system.d/iwd-dbus.conf
+  desktop_command iwd /usr/libexec/iwd
+  desktop_command alpenglow-role /usr/local/bin/alpenglow-role-publish
+  desktop_command state-mount /usr/local/bin/mount-state.sh
+  locked_accounts root
+  grep -q '^alpenglow:x:770:770:' "${ROOTFS}/etc/passwd" || problem 'alpenglow must use the state owner 770:770'
+  grep -q '^alpenglow:x:770:' "${ROOTFS}/etc/group" || problem 'seatd requires the alpenglow group at GID 770'
+
+  if [ -n "${session_service}" ]; then
+    boot_has "${session_service}" || problem "${session_service} is not started at boot"
+    [ "${session_service}" != sold ] || desktop_executables /usr/bin/sold
+    desktop_command "${session_service}" "/usr/bin/${session_service}"
+    desktop_dependencies "${session_service}:state-mount" "${session_service}:seatd"
   fi
 fi
 
-if [ "${check_greetd}" = 1 ]; then
-  for exe in /usr/bin/greetd /usr/bin/cage /usr/bin/seatd /sbin/udevd /sbin/udevadm \
-    /usr/bin/dbus-daemon /usr/bin/dbus-uuidgen /usr/libexec/iwd /sbin/unix_chkpwd \
-    /usr/local/bin/udev-coldplug /usr/local/bin/alpenglow-login /usr/local/bin/alpenglow-role-publish \
-    /usr/local/bin/alpenglow-session-start /usr/local/bin/mount-state.sh \
-    /usr/bin/alpenglowed-run.sh /usr/bin/alpenglowed-bin /lib/ld-musl-x86_64.so.1 /lib64/ld-linux-x86-64.so.2; do
-    [ -f "${ROOTFS}${exe}" ] && [ -s "${ROOTFS}${exe}" ] && [ -x "${ROOTFS}${exe}" ] ||
-      problem "missing or non-executable desktop payload: ${exe}"
-  done
-  # PAM modules and D-Bus policy are loaded at runtime, not by the ELF loader.
-  for file in /etc/pam.d/greetd /etc/pam.d/base-auth /etc/pam.d/base-account /etc/pam.d/base-password \
+# Only the installed greetd path gets desktop-services.sh's generated units.
+if [ "${session_service}" = greetd ]; then
+  desktop_executables /usr/bin/greetd /sbin/unix_chkpwd /usr/local/bin/udev-coldplug \
+    /usr/local/bin/alpenglow-session-start /usr/bin/alpenglowed-run.sh /usr/bin/alpenglowed-bin
+  desktop_runtime_files /etc/pam.d/greetd /etc/pam.d/base-auth /etc/pam.d/base-account /etc/pam.d/base-password \
     /etc/pam.d/base-session /etc/pam.d/base-session-noninteractive /usr/lib/security/pam_unix.so \
     /usr/lib/security/pam_rundir.so /usr/lib/security/pam_nologin.so /usr/lib/security/pam_env.so \
-    /usr/lib/security/pam_limits.so /etc/dbus-1/system.conf /usr/share/dbus-1/system.conf /usr/share/dbus-1/system.d/iwd-dbus.conf; do
-    [ -f "${ROOTFS}${file}" ] && [ -s "${ROOTFS}${file}" ] || problem "missing desktop runtime file: ${file}"
-  done
+    /usr/lib/security/pam_limits.so
 
-  boot_has greetd || problem 'greetd is not started at boot'
-  for edge in greetd:state-mount greetd:seatd greetd:udev-coldplug greetd:desktop-runtime greetd:alpenglow-role \
+  desktop_dependencies greetd:udev-coldplug greetd:desktop-runtime greetd:alpenglow-role \
     desktop-runtime:state-mount desktop-runtime:mount-filesystems alpenglow-role:mount-filesystems seatd:mount-filesystems \
-    udev-coldplug:udevd udevd:mount-filesystems iwd:dbus dbus:mount-filesystems; do
-    [ -s "${units}/${edge#*:}" ] && grep -Fqx "depends-on = ${edge#*:}" "${units}/${edge%:*}" ||
-      problem "${edge%:*} must depend on ${edge#*:}"
-  done
-  for pair in greetd:/usr/bin/greetd iwd:/usr/libexec/iwd udevd:/sbin/udevd udev-coldplug:/usr/local/bin/udev-coldplug \
-    alpenglow-role:/usr/local/bin/alpenglow-role-publish state-mount:/usr/local/bin/mount-state.sh; do
-    grep -Fqx "command = ${pair#*:}" "${units}/${pair%:*}" || problem "${pair%:*} must run ${pair#*:}"
-  done
+    udev-coldplug:udevd udevd:mount-filesystems iwd:dbus dbus:mount-filesystems
+  desktop_command udevd /sbin/udevd
+  desktop_command udev-coldplug /usr/local/bin/udev-coldplug
   grep -q '^command = .*/usr/bin/dbus-daemon --system' "${units}/dbus" || problem 'dbus must start the system bus'
   grep -Eq '^command = /usr/bin/seatd -g alpenglow( |$)' "${units}/seatd" || problem 'seatd must grant access to alpenglow'
   grep -Fqx 'command = /usr/local/bin/alpenglow-session-start --prepare' "${units}/desktop-runtime" ||
     problem 'desktop-runtime must only prepare the session'
 
-  for account in root greetd alpenglow messagebus; do
-    awk -F: -v name="${account}" '$1 == name { count++; locked = $2 == "!" } END { exit !(count == 1 && locked) }' \
-      "${ROOTFS}/etc/shadow" || problem "${account} must ship locked"
-  done
-  grep -q '^alpenglow:x:770:770:' "${ROOTFS}/etc/passwd" || problem 'alpenglow must use the state owner 770:770'
-  grep -q '^alpenglow:x:770:' "${ROOTFS}/etc/group" || problem 'seatd requires the alpenglow group at GID 770'
+  locked_accounts greetd alpenglow messagebus
   for account in greetd messagebus; do
     grep -Eq "^${account}:x:[1-9][0-9]*:[1-9][0-9]*:" "${ROOTFS}/etc/passwd" || problem "missing non-root ${account} user"
   done

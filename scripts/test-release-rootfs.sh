@@ -100,16 +100,40 @@ done
 grep -qx 'depends-on = state-mount' "${tmp}/release-potato/rootfs/etc/dinit.d/boot" ||
   fail "potato release: persistent state must remain required"
 
-(
-  export ALPENGLOW_SESSION=none ALPENGLOW_REQUIRE_STATE=1
-  out="${tmp}/desktop-none"
-  payloads "${out}" desktop
-  compose desktop "${out}"
-  check desktop "${out}" >/dev/null || fail 'desktop: disabled session rejected'
-  printf 'waits-for = live-installer\n' >> "${out}/rootfs/etc/dinit.d/boot"
-  if check desktop "${out}" 2>"${tmp}/err"; then fail 'desktop: disabled session accepted live installer'; fi
-  grep -Fq 'live-installer' "${tmp}/err" || fail 'desktop: wrong error for disabled session'
-)
+reject_desktop() {
+  if check desktop "${2:-${tmp}/release-desktop}" 2>"${tmp}/err"; then
+    fail "desktop ${ALPENGLOW_SESSION:-alpenglowed} accepted broken ${1}"
+  fi
+  grep -Fq "$1" "${tmp}/err" || fail "desktop: wrong error for ${1}"
+}
+
+for session in cage sold none; do
+  (
+    export ALPENGLOW_SESSION="${session}" ALPENGLOW_REQUIRE_STATE=1
+    out="${tmp}/desktop-${session}"
+    root="${out}/rootfs"
+    payloads "${out}" desktop
+    # Direct and disabled sessions do not need the greetd login stack.
+    rm "${root}/usr/bin/greetd" "${root}/etc/pam.d/greetd" "${root}/usr/bin/alpenglowed-bin"
+    [ "${session}" != sold ] || stub "${root}/usr/bin/sold"
+    compose desktop-full "${out}"
+    check desktop-full "${out}" >/dev/null || fail "desktop: ${session} session rejected"
+    for file in usr/bin/cage usr/bin/seatd usr/libexec/iwd usr/local/bin/alpenglow-login; do
+      mv "${root}/${file}" "${tmp}/removed"
+      reject_desktop "/${file}" "${out}"
+      mv "${tmp}/removed" "${root}/${file}"
+    done
+    boot="${root}/etc/dinit.d/boot"
+    if [ "${session}" = none ]; then
+      printf 'waits-for = live-installer\n' >> "${boot}"
+      reject_desktop live-installer "${out}"
+    else
+      sed -E "/^(depends-on|waits-for) = ${session}$/d" "${boot}" > "${tmp}/boot"
+      mv "${tmp}/boot" "${boot}"
+      reject_desktop "${session} is not started at boot" "${out}"
+    fi
+  )
+done
 
 for edition in potato internet; do
   boot="${tmp}/release-${edition}/rootfs/etc/dinit.d/boot"
@@ -141,10 +165,6 @@ dhcp eth0' ] || fail 'desktop: wired boot did not start DHCP'
 for interface in lo eth0; do
   if network_start "${interface}" >/dev/null; then fail "desktop: ignored ${interface} failure"; fi
 done
-reject_desktop() {
-  if check desktop "${tmp}/release-desktop" 2>"${tmp}/err"; then fail "desktop accepted broken ${1}"; fi
-  grep -Fq "$1" "${tmp}/err" || fail "desktop: wrong error for ${1}"
-}
 for file in usr/bin/cage usr/bin/seatd usr/bin/greetd usr/bin/alpenglowed-run.sh usr/bin/alpenglowed-bin \
   sbin/udevd sbin/udevadm usr/bin/dbus-daemon usr/libexec/iwd etc/pam.d/greetd usr/lib/security/pam_rundir.so; do
   mv "${desktop}/${file}" "${tmp}/removed"
@@ -202,6 +222,10 @@ for edition in potato desktop; do
     mv "${tmp}/cage" "${live}/usr/bin/cage"
     # The real installed graph supplies greetd. Also cover legacy direct sessions.
     printf 'depends-on = alpenglowed\nwaits-for = foot\n' >> "${units}/boot"
+    for svc in cage sold alpenglow-session; do
+      printf 'waits-for = %s\n' "${svc}" >> "${units}/boot"
+      ln -sf "/etc/dinit.d/${svc}" "${units}/boot.d/${svc}"
+    done
   fi
   sh "${REPO_ROOT}/scripts/stage-live-installer.sh" "${live}" "${tmp}/image" "${tmp}/cli" "${gui}"
   grep -qx 'depends-on = live-installer' "${units}/shell-ttyS0"
@@ -217,7 +241,7 @@ for edition in potato desktop; do
     grep -qx 'depends-on = mount-filesystems' "${units}/seatd"
     grep -Fqx 'exec /usr/bin/cage -- /usr/bin/alpenglow-install-gui /run/alpenglow/alpenglow.img.zst' "${live}/usr/local/bin/start-desktop"
     ! grep -Eq '= (greetd|alpenglowed|alpenglowed-lite|alpenglow-session|foot|cage|sold)$' "${units}/boot" || fail 'competing desktop service on live media'
-    for svc in greetd alpenglowed alpenglowed-lite foot; do
+    for svc in greetd alpenglowed alpenglowed-lite alpenglow-session foot cage sold; do
       [ ! -L "${units}/boot.d/${svc}" ] || fail "live boot.d starts ${svc}"
     done
   else

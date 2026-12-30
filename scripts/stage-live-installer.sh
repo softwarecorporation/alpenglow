@@ -38,10 +38,10 @@ done
 cp "${gui}" "${root}/usr/bin/alpenglow-install-gui"
 if [ ! -f "${units}/desktop" ]; then
   # Only the installer may claim the live seat. Keep the installed boot graph intact.
-  sed -E '/^(depends-on|waits-for) = (greetd|alpenglowed|alpenglowed-lite|foot)$/d' \
+  sed -E '/^(depends-on|waits-for) = (greetd|alpenglowed|alpenglowed-lite|alpenglow-session|foot|cage|sold)$/d' \
     "${units}/boot" > "${units}/boot.live"
   mv "${units}/boot.live" "${units}/boot"
-  for service in greetd alpenglowed alpenglowed-lite foot; do
+  for service in greetd alpenglowed alpenglowed-lite alpenglow-session foot cage sold; do
     rm -f "${units}/boot.d/${service}"
   done
   sh "$(dirname -- "$0")/lib/desktop-services.sh" "${root}"
