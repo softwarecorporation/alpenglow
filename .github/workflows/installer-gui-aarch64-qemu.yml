@@ -22,6 +22,7 @@ on:
       - scripts/stage-live-installer.sh
       - scripts/release-assets.sh
       - scripts/test-release-desktop-boot.py
+      - scripts/test-release-x86-boot.sh
       - scripts/lib/assemble-rootfs.sh
       - scripts/lib/desktop-services.sh
       - scripts/lib/arm64-kernel-image.sh
@@ -146,6 +147,10 @@ jobs:
         run: |
           base="build/release/assets/alpenglow-$VERSION-desktop-$ALPENGLOW_ARCH"
           python3 scripts/test-release-desktop-boot.py "$ALPENGLOW_ARCH" "$base.img.zst" "$base.iso" evidence
+
+      - name: Verify desktop login and persistence under SeaBIOS and OVMF
+        if: matrix.arch == 'x86_64'
+        run: sh scripts/test-release-x86-boot.sh "build/release/assets/alpenglow-$VERSION-desktop-x86_64.img.zst"
 
       - uses: actions/upload-artifact@v4
         if: always()
