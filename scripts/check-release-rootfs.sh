@@ -126,43 +126,46 @@ if [ "${ALPENGLOW_SKU}" = desktop ] && [ "${ALPENGLOW_DESKTOP_FULL:-1}" = 1 ] &&
     /lib/ld-musl-x86_64.so.1 /lib64/ld-linux-x86-64.so.2
   desktop_runtime_files /etc/dbus-1/system.conf /usr/share/dbus-1/system.conf /usr/share/dbus-1/system.d/iwd-dbus.conf
   desktop_command iwd /usr/libexec/iwd
+  desktop_dependencies iwd:dbus dbus:mount-filesystems seatd:mount-filesystems
+  grep -q '^command = .*/usr/bin/dbus-daemon --system' "${units}/dbus" || problem 'dbus must start the system bus'
+  grep -Fqx 'ready-notification = pipefd:3' "${units}/dbus" || problem 'dbus must signal readiness before iwd starts'
+  grep -Eq '^messagebus:x:[1-9][0-9]*:[1-9][0-9]*:' "${ROOTFS}/etc/passwd" || problem 'missing non-root messagebus user'
+  grep -Eq '^messagebus:x:[1-9][0-9]*:' "${ROOTFS}/etc/group" || problem 'missing non-root messagebus group'
   desktop_command alpenglow-role /usr/local/bin/alpenglow-role-publish
   desktop_command state-mount /usr/local/bin/mount-state.sh
-  locked_accounts root
+  locked_accounts root messagebus
   grep -q '^alpenglow:x:770:770:' "${ROOTFS}/etc/passwd" || problem 'alpenglow must use the state owner 770:770'
   grep -q '^alpenglow:x:770:' "${ROOTFS}/etc/group" || problem 'seatd requires the alpenglow group at GID 770'
+  grep -Eq '^command = /usr/bin/seatd -g alpenglow( |$)' "${units}/seatd" || problem 'seatd must grant access to alpenglow'
 
   if [ -n "${session_service}" ]; then
     boot_has "${session_service}" || problem "${session_service} is not started at boot"
     [ "${session_service}" != sold ] || desktop_executables /usr/bin/sold
     desktop_command "${session_service}" "/usr/bin/${session_service}"
-    desktop_dependencies "${session_service}:state-mount" "${session_service}:seatd"
+    desktop_executables /usr/local/bin/udev-coldplug
+    desktop_dependencies "${session_service}:state-mount" "${session_service}:seatd" "${session_service}:udev-coldplug" \
+      udev-coldplug:udevd udevd:mount-filesystems
+    desktop_command udevd /sbin/udevd
+    desktop_command udev-coldplug /usr/local/bin/udev-coldplug
   fi
 fi
 
-# Only the installed greetd path gets desktop-services.sh's generated units.
+# Only the installed greetd path gets the login manager and its PAM stack.
 if [ "${session_service}" = greetd ]; then
-  desktop_executables /usr/bin/greetd /sbin/unix_chkpwd /usr/local/bin/udev-coldplug \
+  desktop_executables /usr/bin/greetd /sbin/unix_chkpwd \
     /usr/local/bin/alpenglow-session-start /usr/bin/alpenglowed-run.sh /usr/bin/alpenglowed-bin
   desktop_runtime_files /etc/pam.d/greetd /etc/pam.d/base-auth /etc/pam.d/base-account /etc/pam.d/base-password \
     /etc/pam.d/base-session /etc/pam.d/base-session-noninteractive /usr/lib/security/pam_unix.so \
     /usr/lib/security/pam_rundir.so /usr/lib/security/pam_nologin.so /usr/lib/security/pam_env.so \
     /usr/lib/security/pam_limits.so
 
-  desktop_dependencies greetd:udev-coldplug greetd:desktop-runtime greetd:alpenglow-role \
-    desktop-runtime:state-mount desktop-runtime:mount-filesystems alpenglow-role:mount-filesystems seatd:mount-filesystems \
-    udev-coldplug:udevd udevd:mount-filesystems iwd:dbus dbus:mount-filesystems
-  desktop_command udevd /sbin/udevd
-  desktop_command udev-coldplug /usr/local/bin/udev-coldplug
-  grep -q '^command = .*/usr/bin/dbus-daemon --system' "${units}/dbus" || problem 'dbus must start the system bus'
-  grep -Eq '^command = /usr/bin/seatd -g alpenglow( |$)' "${units}/seatd" || problem 'seatd must grant access to alpenglow'
+  desktop_dependencies greetd:desktop-runtime greetd:alpenglow-role \
+    desktop-runtime:state-mount desktop-runtime:mount-filesystems alpenglow-role:mount-filesystems
   grep -Fqx 'command = /usr/local/bin/alpenglow-session-start --prepare' "${units}/desktop-runtime" ||
     problem 'desktop-runtime must only prepare the session'
 
-  locked_accounts greetd alpenglow messagebus
-  for account in greetd messagebus; do
-    grep -Eq "^${account}:x:[1-9][0-9]*:[1-9][0-9]*:" "${ROOTFS}/etc/passwd" || problem "missing non-root ${account} user"
-  done
+  locked_accounts greetd alpenglow
+  grep -Eq '^greetd:x:[1-9][0-9]*:[1-9][0-9]*:' "${ROOTFS}/etc/passwd" || problem 'missing non-root greetd user'
   # Check the effective config, not just the existence of the autologin template.
   awk -F ' *= *' '
     /^\[/ { section = $0; next }

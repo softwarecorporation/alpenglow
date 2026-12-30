@@ -622,8 +622,8 @@ _assemble_production_rootfs() {
     sh "${BACKEND_DIR}/scripts/configure-rootfs.sh" "${ROOTFS_DIR}"
 
   _assemble_qemu_serial_login
-  if grep -qx 'depends-on = greetd' "${ROOTFS_DIR}/etc/dinit.d/boot"; then
-    sh "${ROOT_DIR}/scripts/lib/desktop-services.sh" "${ROOTFS_DIR}" greetd
+  if grep -qx 'depends-on = iwd' "${ROOTFS_DIR}/etc/dinit.d/boot"; then
+    sh "${ROOT_DIR}/scripts/lib/desktop-services.sh" "${ROOTFS_DIR}" installed
   fi
 
   if [ ! -f "${ROOTFS_DIR}/etc/dinit.d/mount-filesystems" ]; then

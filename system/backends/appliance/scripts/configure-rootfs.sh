@@ -61,6 +61,14 @@ ensure_user() { name="$1"; uid="$2"; gid="$3"; home="$4"; shell="${5:-/usr/sbin/
     printf '%s:x:%s:%s:%s:%s:%s\n' "${name}" "${uid}" "${gid}" "${name}" "${home}" "${shell}" >>"${ROOTFS}/etc/passwd"
   fi
 }
+ensure_locked_accounts() {
+  for account do
+    if ! grep -q "^${account}:" "${ROOTFS}/etc/shadow" 2>/dev/null; then
+      printf '%s:!:19999:0:99999:7:::\n' "${account}" >> "${ROOTFS}/etc/shadow"
+    fi
+  done
+  chmod 600 "${ROOTFS}/etc/shadow"
+}
 
 ensure_group "alpenglow" "${ALPENGLOW_GID}"
 # sold group moved to soliloquy
@@ -249,6 +257,13 @@ if [ "${ARTIFACT}" = "userspace" ]; then
   [ -n "${BOOT_SERVICES}" ] || BOOT_SERVICES="syslogd"
 fi
 
+if boot_has iwd; then
+  ensure_group messagebus 783
+  ensure_user messagebus 783 783 /var/empty
+  ensure_locked_accounts messagebus
+  mkdir -p "${ROOTFS}/var/empty"
+fi
+
 case "${SESSION}" in
   alpenglowed)
     boot_add seatd
@@ -261,15 +276,7 @@ case "${SESSION}" in
       boot_strip alpenglowed alpenglowed-lite foot
       ensure_group greetd 782
       ensure_user greetd 782 782 /var/empty /bin/sh
-      ensure_group messagebus 783
-      ensure_user messagebus 783 783 /var/empty
-      mkdir -p "${ROOTFS}/var/empty"
-      for account in alpenglow greetd messagebus; do
-        if ! grep -q "^${account}:" "${ROOTFS}/etc/shadow" 2>/dev/null; then
-          printf '%s:!:19999:0:99999:7:::\n' "${account}" >> "${ROOTFS}/etc/shadow"
-        fi
-      done
-      chmod 600 "${ROOTFS}/etc/shadow"
+      ensure_locked_accounts alpenglow greetd
     else
       boot_add alpenglowed
       boot_add foot
