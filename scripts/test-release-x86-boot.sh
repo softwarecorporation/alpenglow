@@ -34,6 +34,7 @@ import time
 tmp = sys.argv[1]
 firmware = os.environ['OVMF_CODE']
 persistent = os.environ['ALPENGLOW_EDITION'] != 'fast'
+desktop = os.environ['ALPENGLOW_EDITION'] == 'desktop'
 
 def run_boot(name, args, serial, command, token, boot, password, wrong_password):
     log = bytearray()
@@ -164,11 +165,13 @@ for name in ('seabios', 'ovmf'):
     password = 'Ag!' + secrets.token_urlsafe(24)
     wrong_password = 'Wrong!' + secrets.token_urlsafe(24)
     args = [
-        'qemu-system-x86_64', '-machine', 'q35', '-m', '768', '-smp', '2',
+        'qemu-system-x86_64', '-machine', 'q35', '-m', '4096' if desktop else '768', '-smp', '2',
         '-display', 'none', '-monitor', 'none', '-no-reboot', '-nic', 'none',
         '-serial', 'unix:' + serial + ',server=on,wait=off',
         '-drive', 'file=' + overlay + ',format=qcow2,if=virtio',
     ]
+    if desktop:
+        args += ['-vga', 'none', '-device', 'virtio-gpu-pci']
     if name == 'ovmf':
         varstore = os.path.join(tmp, 'ovmf-vars.fd')
         shutil.copyfile(os.environ['OVMF_VARS_TEMPLATE'], varstore)
