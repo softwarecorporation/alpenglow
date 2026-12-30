@@ -60,6 +60,9 @@ docker run --rm --platform linux/amd64 -e ALPENGLOW_SKU="${SKU}" \
   sed -i "s#crepuscularity-gpui = { path = \"../crepuscularity/crates/crepuscularity-gpui\", features = \\[\"wayland\"\\] }#crepuscularity-gpui = { version = \"0.5.0\", features = [\"wayland\"] }#g" Cargo.toml
   sed -i "s#crepuscularity-web = { path = \"../crepuscularity/crates/crepuscularity-web\" }#crepuscularity-web = \"0.4.11\"#" Cargo.toml
   sed -i "s#crepuscularity-gpui = { path = \"../../crepuscularity/crates/crepuscularity-gpui\", features = \\[\"wayland\"\\] }#crepuscularity-gpui = { version = \"0.5.0\", features = [\"wayland\"] }#" alpenglow-greeter/Cargo.toml
+  # The host must be able to remove even a partially built tree on the next run.
+  owner=$(stat -c "%u:%g" "/out")
+  trap "chown -R $owner /out" EXIT
   mkdir -p /out/usr/bin
   case "${ALPENGLOW_SKU}" in
     potato|potatoes)

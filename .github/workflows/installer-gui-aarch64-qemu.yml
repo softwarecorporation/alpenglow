@@ -137,6 +137,10 @@ jobs:
           set -euo pipefail
           sh scripts/release-assets.sh "$VERSION"
           sh scripts/verify-release-assets.sh "$VERSION" "desktop-$ALPENGLOW_ARCH" build/release/assets .
+          if [ "$ALPENGLOW_ARCH" = x86_64 ]; then
+            # A second build must be able to clear Docker's output without sudo.
+            rm -r build/native/alpenglowed-musl
+          fi
 
       - name: Boot both UEFI guests and check the rendered installer
         run: |
