@@ -124,6 +124,28 @@ fn confirmed_disk_identity_is_checked_before_writing() {
     assert_eq!(read_prefix(&second), before);
 }
 
+#[cfg(all(feature = "gui", target_os = "linux"))]
+#[test]
+fn headless_gui_fails_without_using_a_command_line_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.img");
+    let target = dir.path().join("target.img");
+    fs::write(&source, b"new image").unwrap();
+    fs::write(&target, b"keep target").unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_alpenglow-install-gui"))
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .args([&source, &target])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(error.contains("Failed to open installer window"), "{error}");
+    assert!(!error.contains("install failed:"), "{error}");
+    assert_eq!(fs::read(target).unwrap(), b"keep target");
+}
+
 #[test]
 fn tui_rejects_invalid_targets_without_writing() {
     let dir = tempfile::tempdir().unwrap();

@@ -832,8 +832,8 @@ fn main() {
         );
         if let Err(e) = cx.open_window(options, |_, cx| cx.new(|cx| InstallerView::new(source, cx)))
         {
-            eprintln!("Failed to open window: {:?}", e);
-            cx.quit();
+            eprintln!("Failed to open installer window: {e}. No disk was written.");
+            std::process::exit(1);
         }
     });
 }

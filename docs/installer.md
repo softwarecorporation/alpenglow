@@ -22,9 +22,10 @@ The installed system starts its normal desktop without the live image or wizard.
 
 ## Safety
 
-- **Choose a whole disk in the GUI.** A command-line target cannot preselect a disk. The installer
-  opens the device exclusively and checks its identity, including Linux `diskseq`, against your
-  selection. It keeps the same device open through verification and GPT relocation.
+- **Choose a whole disk in the GUI.** A command-line target cannot preselect a disk. If the window
+  cannot open, the GUI exits with an error and leaves the disk untouched. After you choose a disk,
+  the installer opens it exclusively and checks its identity, including Linux `diskseq`, against
+  your selection. It keeps the same device open through verification and GPT relocation.
 - **In-use disks are refused.** `/proc/self/mountinfo` is resolved to whole disks through sysfs
   (partitions, device-mapper/RAID, multi-device filesystems). Any disk with a mounted filesystem
   is blocked, and so is the disk holding the installer image. The check runs again right before
