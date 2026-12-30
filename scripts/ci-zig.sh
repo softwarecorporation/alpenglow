@@ -42,7 +42,8 @@ if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
   group="kernelctl-ci-$$"
   printf '{"profile":"ci","groups":[{"path":"alpenglow/%s","cpu_weight":100}],"sysctl":{"kernel.alpenglow_ci":"1"}}\n' "${group}" > "${tmp}/policy.json"
 
-  "${kernelctl}" apply --dry-run --policy "${tmp}/policy.json" --runtime-state "${tmp}/new/state.env"
+  "${kernelctl}" apply --dry-run --policy "${tmp}/policy.json" --runtime-state "${tmp}/new/state.env" 2>"${tmp}/err" || fail "kernelctl apply failed: $(cat "${tmp}/err")"
+  [ ! -s "${tmp}/err" ] || fail "successful kernelctl apply wrote to stderr: $(cat "${tmp}/err")"
   [ ! -e "${tmp}/new" ] || fail 'dry-run created the runtime-state directory'
   printf 'keep\n' > "${tmp}/state.env"
   "${bin}/alpenglow-ctl" kernel --policy "${tmp}/policy.json" --runtime-state "${tmp}/state.env" --dry-run
