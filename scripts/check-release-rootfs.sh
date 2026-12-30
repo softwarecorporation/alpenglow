@@ -25,6 +25,8 @@ have_bin() { [ -x "${ROOTFS}/usr/sbin/$1" ] || [ -x "${ROOTFS}/usr/bin/$1" ]; }
 [ -d "${ROOTFS}" ] || { echo "check-release-rootfs: no rootfs at ${ROOTFS}" >&2; exit 1; }
 [ -e "${ROOTFS}/init" ] || problem "/init missing"
 [ -f "${ROOTFS}/etc/dinit.d/boot" ] || problem "dinit boot service missing"
+glibc="$(find "${ROOTFS}" \( -name 'ld-linux*.so*' -o -name libc.so.6 \) -print)"
+[ -z "${glibc}" ] || problem "unexpected glibc runtime: ${glibc}"
 
 # No account may have an empty password field.
 if [ -f "${ROOTFS}/etc/shadow" ]; then
@@ -119,11 +121,12 @@ if [ "${ALPENGLOW_SKU}" = desktop ] && [ "${ALPENGLOW_DESKTOP_FULL:-1}" = 1 ] &&
   grep -q '^command = /bin/toybox getty -L -l /usr/local/bin/alpenglow-login 115200 ttyS0 ' "${units}/shell-ttyS0" ||
     problem 'shell-ttyS0 must use the first-login wrapper'
 
-  # The live GUI reuses Cage, seatd, udev and both loaders even with SESSION=none.
+  # The live GUI reuses Cage, seatd, udev and musl even with SESSION=none.
   desktop_executables /usr/bin/cage /usr/bin/seatd /sbin/udevd /sbin/udevadm \
     /usr/bin/dbus-daemon /usr/bin/dbus-uuidgen /usr/libexec/iwd /usr/local/bin/alpenglow-login \
     /usr/local/bin/alpenglow-role-publish /usr/local/bin/mount-state.sh \
-    /lib/ld-musl-x86_64.so.1 /lib64/ld-linux-x86-64.so.2
+    /lib/ld-musl-x86_64.so.1
+  desktop_runtime_files /usr/lib/libvulkan.so.1 /usr/lib/libwayland-client.so.0
   desktop_runtime_files /etc/dbus-1/system.conf /usr/share/dbus-1/system.conf /usr/share/dbus-1/system.d/iwd-dbus.conf
   desktop_command iwd /usr/libexec/iwd
   desktop_dependencies iwd:dbus dbus:mount-filesystems seatd:mount-filesystems
@@ -153,7 +156,7 @@ fi
 # Only the installed greetd path gets the login manager and its PAM stack.
 if [ "${session_service}" = greetd ]; then
   desktop_executables /usr/bin/greetd /sbin/unix_chkpwd \
-    /usr/local/bin/alpenglow-session-start /usr/bin/alpenglowed-run.sh /usr/bin/alpenglowed-bin
+    /usr/local/bin/alpenglow-session-start /usr/bin/alpenglowed
   desktop_runtime_files /etc/pam.d/greetd /etc/pam.d/base-auth /etc/pam.d/base-account /etc/pam.d/base-password \
     /etc/pam.d/base-session /etc/pam.d/base-session-noninteractive /usr/lib/security/pam_unix.so \
     /usr/lib/security/pam_rundir.so /usr/lib/security/pam_nologin.so /usr/lib/security/pam_env.so \

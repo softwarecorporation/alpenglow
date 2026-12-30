@@ -80,7 +80,7 @@ fi
   exit 1
 }
 # A failed requested service build must stop even when old binaries exist.
-sed -n '/^# Build userspace services$/,/^if \[ "${GRAPHICAL}" = "1" \]; then$/p' "${root}/scripts/boot-native.sh" |
+sed -n '/^# Build userspace services$/,/^# Graphical builds:/p' "${root}/scripts/boot-native.sh" |
   sed '$d' > "${tmp}/services.sh"
 cat > "${tmp}/bin/docker" <<'EOF'
 #!/bin/sh
@@ -98,7 +98,7 @@ for fail_at in 1 2 3 4; do
   printf 0 > "${tmp}/calls"
   status=0
   PATH="${tmp}/bin:${PATH}" PROBE_LOG="${tmp}/calls" PROBE_FAIL_AT="$fail_at" \
-    ARCH=x86_64 DOCKER_PLATFORM=linux/amd64 GRAPHICAL=1 BACKEND_DIR="${root}/system/backends/appliance" \
+    ARCH=x86_64 DOCKER_PLATFORM=linux/amd64 GRAPHICAL=1 GRAPHICS_BACKEND=software BACKEND_DIR="${root}/system/backends/appliance" \
     BUILD_SERVICES=1 OUT_DIR="${tmp}/build/native" ROOT_DIR="${root}" \
     sh -eu "${tmp}/services.sh" > "${tmp}/output" 2>&1 || status=$?
   [ "$status" -eq 71 ] && [ "$(cat "${tmp}/calls")" -eq "$fail_at" ] || {

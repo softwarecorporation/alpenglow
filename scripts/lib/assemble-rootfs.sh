@@ -483,7 +483,7 @@ _assemble_native_boot_services() {
       [ -f "${ROOTFS_DIR}/usr/local/bin/alpenglow-pressurectl-zig" ] && BOOT_SERVICES="${BOOT_SERVICES} alpenglow-pressure"
       if [ "${ALPENGLOW_DESKTOP_FULL}" = "1" ] && [ -f "${ROOTFS_DIR}/usr/bin/greetd" ]; then
         BOOT_SERVICES="${BOOT_SERVICES} greetd"
-      elif [ -f "${ROOTFS_DIR}/usr/bin/alpenglowed-bin" ]; then
+      elif [ -f "${ROOTFS_DIR}/usr/bin/alpenglowed" ]; then
         BOOT_SERVICES="${BOOT_SERVICES} alpenglowed"
       fi
       ;;
@@ -537,7 +537,7 @@ _native_service_runnable() (
   case "${service}" in
     mount-filesystems) toybox_has mount || return 1 ;;
     alpenglow-zram) _native_executable /usr/local/bin/alpenglow-zramctl-zig || return 1 ;;
-    alpenglowed) _native_executable /usr/bin/alpenglowed-bin || _native_executable /usr/bin/alpenglowed || return 1 ;;
+    alpenglowed) _native_executable /usr/bin/alpenglowed || return 1 ;;
     alpenglowed-lite) _native_executable /usr/bin/alpenglowed-lite || return 1 ;;
     networking)
       toybox_has ifconfig || return 1

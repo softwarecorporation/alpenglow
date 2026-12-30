@@ -100,14 +100,10 @@ if [ "${ALPENGLOWED_ROLE}" = "potato" ] || [ "${ALPENGLOWED_ROLE}" = "potatoes" 
   if [ -x /usr/bin/alpenglowed-lite ]; then
     SHELL_BIN="/usr/bin/alpenglowed-lite"
   fi
-elif [ -x /usr/bin/alpenglowed-run.sh ]; then
-  # Keep Debian's library search path on the client, away from musl Cage.
-  SHELL_BIN=/usr/bin/alpenglowed-run.sh
+elif [ -x "${SHELL_BIN}" ]; then
   export LIBSEAT_BACKEND=seatd WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
-elif [ ! -x "${SHELL_BIN}" ] && command -v alpenglowed >/dev/null 2>&1; then
+elif command -v alpenglowed >/dev/null 2>&1; then
   SHELL_BIN="$(command -v alpenglowed)"
-elif [ ! -x "${SHELL_BIN}" ] && [ -x /usr/bin/alpenglowed-bin ]; then
-  SHELL_BIN="/usr/bin/alpenglowed-bin"
 fi
 
 if [ -z "${WAYLAND_DISPLAY:-}" ]; then

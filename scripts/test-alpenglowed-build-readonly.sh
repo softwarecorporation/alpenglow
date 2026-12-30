@@ -1,5 +1,5 @@
 #!/bin/sh
-# The glibc alpenglowed/greeter builds must not change the sibling checkout
+# The musl alpenglowed/greeter builds must not change the sibling checkout
 # they read. Runs each build script against a fake alpenglowed tree (old-style
 # path deps, so any manifest sed would match) with a stand-in `docker` that
 # executes the container script on the host, mapping each -v mount to its host
@@ -35,7 +35,8 @@ snapshot > "${tmp}/before"
 
 bin="${tmp}/bin"
 mkdir -p "${bin}"
-for t in apt-get file; do printf '#!/bin/sh\nexit 0\n' > "${bin}/${t}"; chmod 755 "${bin}/${t}"; done
+printf '#!/bin/sh\nexit 0\n' > "${bin}/apk"
+chmod 755 "${bin}/apk"
 # cargo: refreshes the lockfile and writes the binary where cargo would.
 cat > "${bin}/cargo" << 'EOF'
 #!/bin/sh
@@ -108,11 +109,11 @@ run_build() {
   grep -q ':ro$' "${root}/source-mount" || fail "${name}: source mount is writable"
 }
 
-run_build shell "${SCRIPTS}/build-alpenglowed-glibc.sh"
-[ -f "${tmp}/out-shell/alpenglowed-glibc/usr/bin/alpenglowed" ] || fail "shell: no binary produced"
-run_build greeter "${SCRIPTS}/build-alpenglow-greeter-glibc.sh"
-[ -f "${tmp}/out-greeter/alpenglow-greeter-glibc/usr/bin/alpenglow-greeter" ] || fail "greeter: no binary produced"
-run_build shell-failure "${SCRIPTS}/build-alpenglowed-glibc.sh" 1
-run_build greeter-failure "${SCRIPTS}/build-alpenglow-greeter-glibc.sh" 1
+run_build shell "${SCRIPTS}/build-alpenglowed-musl.sh"
+[ -f "${tmp}/out-shell/alpenglowed-musl/usr/bin/alpenglowed" ] || fail "shell: no binary produced"
+[ -f "${tmp}/out-shell/alpenglowed-musl/usr/bin/alpenglow-greeter" ] || fail "greeter: no binary produced"
+ALPENGLOW_DESKTOP_FULL=0 run_build lite "${SCRIPTS}/build-alpenglowed-musl.sh"
+[ ! -e "${tmp}/out-lite/alpenglowed-musl/usr/bin/alpenglow-greeter" ] || fail "unexpected greeter"
+run_build shell-failure "${SCRIPTS}/build-alpenglowed-musl.sh" 1
 
 printf 'test-alpenglowed-build-readonly: ok\n'

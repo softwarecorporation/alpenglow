@@ -1,9 +1,15 @@
 #!/bin/sh
 # Fetch cage (Wayland kiosk compositor), iwd, greetd + musl runtime deps
-# from Alpine 3.21 packages. Output: $OUT_DIR/cage/
+# from Alpine packages. Output: $OUT_DIR/cage/
 set -eu
 
 OUT_DIR="${1:-/build/out}"
+GRAPHICS_BACKEND="${GRAPHICS_BACKEND:-software}"
+case "$GRAPHICS_BACKEND" in
+  software) alpine=3.23 ;;
+  hardware) alpine=3.24 ;; # First Alpine release with the virtio Vulkan driver.
+  *) echo 'GRAPHICS_BACKEND must be software or hardware' >&2; exit 1 ;;
+esac
 [ -d "${OUT_DIR}" ] || mkdir -p "${OUT_DIR}"
 OUT_DIR="$(CDPATH='' cd -- "${OUT_DIR}" && pwd)"
 # Never validate against a previous build or publish a partial payload.
@@ -11,13 +17,19 @@ rm -rf "${OUT_DIR}/cage"
 stage="$(mktemp -d "${OUT_DIR}/.cage.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
-echo "→ Fetching cage, iwd, greetd + musl deps from Alpine 3.21..."
+echo "→ Fetching cage, iwd, greetd + musl deps from Alpine $alpine ($GRAPHICS_BACKEND)..."
 
-docker run --rm -i --platform linux/amd64 -e "CAGE_MESA=${CAGE_MESA:-0}" \
-  -v "${stage}:/out" alpine:3.21 sh -eu <<'ALPINE'
-  if [ "$CAGE_MESA" = 1 ]; then set -- mesa-dri-gallium; fi
+docker run --rm -i --platform linux/amd64 -e "GRAPHICS_BACKEND=$GRAPHICS_BACKEND" \
+  -v "${stage}:/out" "alpine:$alpine" sh -eu <<'ALPINE'
+  if [ "$GRAPHICS_BACKEND" = software ]; then
+    set -- mesa-vulkan-swrast
+  else
+    set -- mesa-vulkan-intel mesa-vulkan-nouveau mesa-vulkan-virtio
+  fi
   apk add --no-cache cage seatd eudev eudev-hwids libinput-udev libinput-libs \
     xkeyboard-config font-dejavu fontconfig iwd dbus greetd greetd-agreety \
+    vulkan-loader mesa-dri-gallium mesa-gbm mesa-egl mesa-gl mesa-gles \
+    wayland-libs-client wayland-libs-cursor wayland-libs-egl libxkbcommon-x11 \
     linux-pam pam-rundir "$@" >/dev/null
 
   # Let the caller remove the staging tree even if validation fails.
@@ -29,7 +41,7 @@ docker run --rm -i --platform linux/amd64 -e "CAGE_MESA=${CAGE_MESA:-0}" \
   cp /usr/bin/cage /usr/bin/seatd /usr/bin/iwctl /usr/bin/dbus-daemon \
     /usr/bin/dbus-uuidgen /usr/sbin/greetd /usr/bin/agreety /out/usr/bin/
   cp /usr/libexec/iwd /out/usr/libexec/
-  cp /sbin/udevd /sbin/unix_chkpwd /out/sbin/
+  cp /sbin/udevd /usr/sbin/unix_chkpwd /out/sbin/
   cp /bin/udevadm /out/bin/
   ln -s ../bin/udevadm /out/sbin/udevadm
   if [ -x /usr/bin/seatd-launch ]; then cp /usr/bin/seatd-launch /out/usr/bin/; fi
@@ -48,9 +60,7 @@ docker run --rm -i --platform linux/amd64 -e "CAGE_MESA=${CAGE_MESA:-0}" \
 
   # greetd includes Alpine's base-* stack; PAM loads these modules at runtime.
   mkdir -p /out/etc/pam.d /out/etc/security/limits.d /out/usr/lib/security
-  cp /etc/pam.d/greetd /etc/pam.d/base-auth /etc/pam.d/base-account \
-    /etc/pam.d/base-password /etc/pam.d/base-session \
-    /etc/pam.d/base-session-noninteractive /out/etc/pam.d/
+  cp /etc/pam.d/greetd /usr/lib/pam.d/base-* /out/etc/pam.d/
   cp /etc/environment /out/etc/
   cp /etc/security/pam_env.conf /etc/security/limits.conf /out/etc/security/
   cp /usr/lib/security/pam_unix.so /usr/lib/security/pam_nologin.so \
@@ -62,21 +72,47 @@ docker run --rm -i --platform linux/amd64 -e "CAGE_MESA=${CAGE_MESA:-0}" \
     if [ -f "$helper" ] && [ -x "$helper" ]; then set -- "$@" "$helper"; fi
   done
 
-  # Copy DRI drivers
-  if [ "$CAGE_MESA" = 1 ]; then
-    dri=/usr/lib/xorg/modules/dri
-    mkdir -p "/out$dri"
-    cp -P "$dri/libdril_dri.so" "$dri/swrast_dri.so" "$dri/kms_swrast_dri.so" "/out$dri/"
-    ln -s xorg/modules/dri /out/usr/lib/dri
-    set -- "$@" /out/usr/lib/dri/*swrast_dri.so
+  # Alpenglowed and the GUI dlopen these outside cage's ELF dependency tree.
+  for lib in libvulkan.so.1 libEGL.so.1 libGLESv2.so.2 libGL.so.1 libgbm.so.1 libdrm.so.2 \
+    libwayland-client.so.0 libwayland-server.so.0 libwayland-cursor.so.0 libwayland-egl.so.1 \
+    libxkbcommon.so.0 libxkbcommon-x11.so.0 libfontconfig.so.1; do
+    cp -L "/usr/lib/$lib" /out/usr/lib/
+    set -- "$@" "/out/usr/lib/$lib"
+  done
 
-    # Copy gallium pipe loaders and GBM backends when packaged separately.
-    for plugin in /usr/lib/gallium-pipe/pipe_swrast.so /usr/lib/gbm/gbm_dri.so; do
-      [ -f "$plugin" ] || continue
-      mkdir -p "/out${plugin%/*}"
-      cp -L "$plugin" "/out$plugin"
-      set -- "$@" "/out$plugin"
-    done
+  # Copy DRI drivers, retaining Alpine's relative links to the shared shim.
+  mkdir -p /out/usr/lib/dri /out/usr/lib/gbm /out/usr/share/vulkan/icd.d
+  cp /usr/lib/dri/libdril_dri.so /out/usr/lib/dri/
+  if [ "$GRAPHICS_BACKEND" = software ]; then
+    drivers='swrast kms_swrast'
+  else
+    drivers='crocus i915 iris nouveau virtio_gpu vmwgfx zink'
+  fi
+  for driver in $drivers; do
+    cp -P "/usr/lib/dri/${driver}_dri.so" /out/usr/lib/dri/
+  done
+  # Copy the GBM backend, which pulls in Gallium and LLVM on Alpine 3.23.
+  cp /usr/lib/gbm/dri_gbm.so /out/usr/lib/gbm/
+  set -- "$@" /out/usr/lib/dri/*.so /out/usr/lib/gbm/dri_gbm.so
+
+  # Keep only selected ICDs and validate the exact library named by each JSON.
+  for json in /usr/share/vulkan/icd.d/*.json; do
+    name=${json##*/}
+    case "$GRAPHICS_BACKEND:$name" in
+      software:lvp_icd*.json) name=lvp_icd.json ;;
+      hardware:intel*_icd*.json|hardware:nouveau_icd*.json|hardware:virtio*_icd*.json) ;;
+      *) continue ;;
+    esac
+    lib=$(awk -F '"' '$2 == "library_path" {print $4}' "$json")
+    case "$lib" in /usr/lib/libvulkan_*.so) ;; *) echo "Invalid ICD: $json" >&2; exit 1 ;; esac
+    cp "$json" "/out/usr/share/vulkan/icd.d/$name"
+    cp -L "$lib" "/out$lib"
+    set -- "$@" "/out$lib"
+  done
+  if [ "$GRAPHICS_BACKEND" = software ]; then
+    test -f /out/usr/lib/libvulkan_lvp.so
+  else
+    for driver in intel nouveau virtio; do test -f "/out/usr/lib/libvulkan_$driver.so"; done
   fi
 
   # Copy musl dynamic linker before the appliance usrmerge (/lib -> usr/lib).
@@ -85,7 +121,7 @@ docker run --rm -i --platform linux/amd64 -e "CAGE_MESA=${CAGE_MESA:-0}" \
   cp -L "$loader" /out/lib/
   ln -s "${loader##*/}" /out/lib/libc.musl-x86_64.so.1
 
-  # Copy all runtime shared libs into /usr/lib, separate from Debian's multiarch libs.
+  # Copy all runtime shared libs into /usr/lib.
   # Use the same roots for dependency discovery and isolated validation, including
   # pam_limits.so -> libutmps -> libskarnet. Don't hide loader errors in a pipe.
   for bin in "$@"; do

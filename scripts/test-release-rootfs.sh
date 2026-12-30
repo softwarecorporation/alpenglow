@@ -56,14 +56,15 @@ payloads() {
   stub "$1/oil"
   stub "$1/alpenglow-ctl/bin/alpenglow-ctl"
   if [ "${2:-}" = desktop ]; then
-    # boot-native stages Alpine and the glibc client before usrmerge and dinit filtering.
+    # boot-native stages the shared Alpine runtime and clients before usrmerge and dinit filtering.
     for exe in usr/bin/greetd usr/bin/agreety usr/bin/cage usr/bin/seatd sbin/udevd bin/udevadm \
       usr/bin/dbus-daemon usr/bin/dbus-uuidgen usr/libexec/iwd sbin/unix_chkpwd \
-      usr/bin/alpenglowed-run.sh usr/bin/alpenglowed-bin lib/ld-musl-x86_64.so.1 lib64/ld-linux-x86-64.so.2; do
+      usr/bin/alpenglowed lib/ld-musl-x86_64.so.1; do
       stub "$1/rootfs/${exe}"
     done
     ln -s ../bin/udevadm "$1/rootfs/sbin/udevadm"
-    for file in etc/pam.d/greetd etc/pam.d/base-auth etc/pam.d/base-account etc/pam.d/base-password \
+    for file in usr/lib/libvulkan.so.1 usr/lib/libwayland-client.so.0 \
+      etc/pam.d/greetd etc/pam.d/base-auth etc/pam.d/base-account etc/pam.d/base-password \
       etc/pam.d/base-session etc/pam.d/base-session-noninteractive usr/lib/security/pam_unix.so \
       usr/lib/security/pam_rundir.so usr/lib/security/pam_nologin.so usr/lib/security/pam_env.so \
       usr/lib/security/pam_limits.so etc/dbus-1/system.conf usr/share/dbus-1/system.conf usr/share/dbus-1/system.d/iwd-dbus.conf; do
@@ -114,7 +115,7 @@ for session in cage sold none; do
     root="${out}/rootfs"
     payloads "${out}" desktop
     # Direct and disabled sessions do not need the greetd login stack.
-    rm "${root}/usr/bin/greetd" "${root}/etc/pam.d/greetd" "${root}/usr/bin/alpenglowed-bin"
+    rm "${root}/usr/bin/greetd" "${root}/etc/pam.d/greetd" "${root}/usr/bin/alpenglowed"
     [ "${session}" != sold ] || stub "${root}/usr/bin/sold"
     compose desktop-full "${out}"
     check desktop-full "${out}" >/dev/null || fail "desktop: ${session} session rejected"
@@ -174,7 +175,12 @@ dhcp eth0' ] || fail 'desktop: wired boot did not start DHCP'
 for interface in lo eth0; do
   if network_start "${interface}" >/dev/null; then fail "desktop: ignored ${interface} failure"; fi
 done
-for file in usr/bin/cage usr/bin/seatd usr/bin/greetd usr/bin/alpenglowed-run.sh usr/bin/alpenglowed-bin \
+for lib in ld-linux-x86-64.so.2 libc.so.6; do
+  touch "${desktop}/usr/lib/${lib}"
+  reject_desktop 'unexpected glibc runtime'
+  rm "${desktop}/usr/lib/${lib}"
+done
+for file in usr/bin/cage usr/bin/seatd usr/bin/greetd usr/bin/alpenglowed usr/lib/libvulkan.so.1 \
   sbin/udevd sbin/udevadm usr/bin/dbus-daemon usr/libexec/iwd etc/pam.d/greetd usr/lib/security/pam_rundir.so; do
   mv "${desktop}/${file}" "${tmp}/removed"
   reject_desktop "/${file}"
