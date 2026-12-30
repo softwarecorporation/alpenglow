@@ -99,9 +99,18 @@ def observe(proc, work, arch, live):
             if ready_since is None:
                 ready_since = now
             screendump(work)
-            text = subprocess.check_output([
-                "tesseract", "screen.ppm", "stdout", "-l", "eng", "--psm", "11",
-            ], cwd=work, text=True, timeout=20)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            try:
+                text = subprocess.check_output([
+                    "tesseract", "screen.ppm", "stdout", "-l", "eng", "--psm", "11",
+                ], cwd=work, text=True, timeout=min(20, remaining))
+            except subprocess.TimeoutExpired:
+                # A dense console frame can outlast OCR while the desktop starts.
+                print("Screen OCR timed out; checking a fresh frame", file=sys.stderr)
+                ready_since = None
+                continue
             (work / "ocr.txt").write_text(text)
             title = re.search(r"\bInstall\s+Alpenglow\b", text, re.IGNORECASE)
             if not live and title:
