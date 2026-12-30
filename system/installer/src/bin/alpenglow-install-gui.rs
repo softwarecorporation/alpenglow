@@ -819,8 +819,16 @@ fn main() {
         disks
     }
 
+    fn startup_failed(error: impl std::fmt::Display) -> ! {
+        eprintln!("Failed to open installer window: {error}. No disk was written.");
+        std::process::exit(1);
+    }
+
     let (source, _) = parse_install_args(std::env::args_os().skip(1));
-    Application::new().run(|cx: &mut App| {
+    // GPUI 0.2.2 unwraps the Wayland connection before open_window can return an error.
+    let app = std::panic::catch_unwind(Application::new)
+        .unwrap_or_else(|_| startup_failed("could not initialize the display"));
+    app.run(|cx: &mut App| {
         let options = gpui_window_options(
             "alpenglow.installer",
             "Alpenglow Installer",
@@ -832,8 +840,7 @@ fn main() {
         );
         if let Err(e) = cx.open_window(options, |_, cx| cx.new(|cx| InstallerView::new(source, cx)))
         {
-            eprintln!("Failed to open installer window: {e}. No disk was written.");
-            std::process::exit(1);
+            startup_failed(e);
         }
     });
 }

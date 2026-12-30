@@ -126,24 +126,30 @@ fn confirmed_disk_identity_is_checked_before_writing() {
 
 #[cfg(all(feature = "gui", target_os = "linux"))]
 #[test]
-fn headless_gui_fails_without_using_a_command_line_target() {
+fn unavailable_display_fails_without_using_a_command_line_target() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.img");
     let target = dir.path().join("target.img");
     fs::write(&source, b"new image").unwrap();
     fs::write(&target, b"keep target").unwrap();
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_alpenglow-install-gui"))
+    let mut gui = std::process::Command::new(env!("CARGO_BIN_EXE_alpenglow-install-gui"));
+    gui.env_remove("ZED_HEADLESS")
+        .env_remove("WAYLAND_SOCKET")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DISPLAY")
-        .args([&source, &target])
-        .output()
-        .unwrap();
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{error}");
-    assert!(error.contains("Failed to open installer window"), "{error}");
-    assert!(!error.contains("install failed:"), "{error}");
-    assert_eq!(fs::read(target).unwrap(), b"keep target");
+        .args([&source, &target]);
+    for display in [None, Some(dir.path().join("missing-wayland-socket"))] {
+        if let Some(socket) = display {
+            gui.env("WAYLAND_DISPLAY", socket);
+        }
+        let output = gui.output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(error.contains("Failed to open installer window"), "{error}");
+        assert!(!error.contains("install failed:"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"keep target");
+    }
 }
 
 #[test]
