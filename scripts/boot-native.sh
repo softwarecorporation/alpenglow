@@ -480,7 +480,7 @@ mkdir -p "${ROOTFS_DIR}/bin" "${ROOTFS_DIR}/sbin" "${ROOTFS_DIR}/etc" "${ROOTFS_
 cp "${OUT_DIR}/toybox" "${ROOTFS_DIR}/bin/toybox"
 for applet in sh ls cat cp mv rm mkdir rmdir ln mount umount ps kill sleep echo test \
   basename dirname chmod chown touch clear printf yes false true head tail sort wc cut \
-  tr od strings uniq diff sed grep find xargs dd df du stat id whoami hostname \
+  od strings uniq diff sed grep find xargs dd df du stat id whoami hostname \
   dmesg modprobe insmod switch_root getty login more less tar gzip gunzip zcat bzcat \
   date cal reboot halt poweroff syslogd crond logger; do
   ln -sf /bin/toybox "${ROOTFS_DIR}/bin/${applet}" 2>/dev/null || true
@@ -488,6 +488,7 @@ done
 cp "${OUT_DIR}/state-tools/busybox" "${ROOTFS_DIR}/bin/busybox"
 ln -sf /bin/busybox "${ROOTFS_DIR}/bin/sh"
 ln -sf /bin/busybox "${ROOTFS_DIR}/bin/passwd"
+ln -sf /bin/busybox "${ROOTFS_DIR}/bin/tr"
 cp "${OUT_DIR}/state-tools/blkid" "${ROOTFS_DIR}/sbin/blkid"
 mkdir -p "${ROOTFS_DIR}/lib"
 cp "${OUT_DIR}/state-tools/lib/"* "${ROOTFS_DIR}/lib/"
@@ -690,6 +691,7 @@ docker run --rm -i --network none --platform "${DOCKER_PLATFORM}" \
   -v "${ROOTFS_DIR}:/rootfs:ro" alpine:3.21 /rootfs/bin/busybox sh -ec '
   set -u
   /rootfs/bin/busybox --list | grep -qx passwd || { echo "BusyBox passwd is required for console provisioning" >&2; exit 1; }
+  /rootfs/bin/busybox --list | grep -qx tr || { echo "BusyBox tr is required for session startup" >&2; exit 1; }
   f() { local_value=$1; [ "$local_value" = ok ]; }
   value=$(f ok && printf ok)
   [ "$value" = ok ]

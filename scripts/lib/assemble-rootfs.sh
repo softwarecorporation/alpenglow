@@ -540,13 +540,11 @@ _native_service_runnable() (
     alpenglowed) _native_executable /usr/bin/alpenglowed-bin || _native_executable /usr/bin/alpenglowed || return 1 ;;
     alpenglowed-lite) _native_executable /usr/bin/alpenglowed-lite || return 1 ;;
     networking)
-      if [ "${command}" = /bin/toybox ]; then
-        toybox_has ifconfig || return 1
-        if [ "${applet}" = udhcpc ]; then
-          toybox_has route && _native_executable /usr/share/udhcpc/default.script || return 1
-        else
-          _native_executable /usr/sbin/sdhcp || return 1
-        fi
+      toybox_has ifconfig || return 1
+      if [ "${command}" = /bin/toybox ] && [ "${applet}" = udhcpc ]; then
+        toybox_has route && _native_executable /usr/share/udhcpc/default.script || return 1
+      else
+        _native_executable /usr/sbin/sdhcp || return 1
       fi
       ;;
   esac

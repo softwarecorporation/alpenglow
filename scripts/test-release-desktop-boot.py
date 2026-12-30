@@ -74,7 +74,7 @@ def missing_units(serial, arch, live):
     if live:
         required.update({"live-installer", "desktop"})
     elif arch == "x86_64":
-        required.update({"greetd", "desktop-runtime", "dbus", "iwd", "state-mount"})
+        required.update({"greetd", "desktop-runtime", "networking", "dbus", "iwd", "state-mount"})
     else:
         required.add("desktop")
     failed = required.intersection(re.findall(r"\[(?:FAILED|STOPPD)\] (\S+)", log))

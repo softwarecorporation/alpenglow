@@ -111,6 +111,25 @@ done
 desktop="${tmp}/release-desktop/rootfs"
 units="${desktop}/etc/dinit.d"
 grep -qx 'depends-on = state-mount' "${units}/boot" || fail 'desktop release: persistent state must remain required'
+# Run the wired startup command without touching the host's network interfaces.
+network=$(sed -n 's|^command = /bin/sh -ec "\(.*\)"$|\1|p' "${units}/networking" |
+  sed 's|/bin/toybox ifconfig|configure|g; s|/usr/sbin/sdhcp|dhcp|g; s|/sys/class/net/eth0|"$nic"|g')
+[ -n "${network}" ] || fail 'desktop: missing network startup command'
+network_start() {
+  nic="${tmp}/eth0" broken="${1:-}" sh -ec '
+    configure() { echo "$*"; [ "$1" != "$broken" ]; }
+    dhcp() { echo "dhcp $*"; }
+    '"${network}"'
+    wait'
+}
+[ "$(network_start)" = 'lo 127.0.0.1 up' ] || fail 'desktop: offline boot attempted wired setup'
+mkdir "${tmp}/eth0"
+[ "$(network_start)" = 'lo 127.0.0.1 up
+eth0 up
+dhcp eth0' ] || fail 'desktop: wired boot did not start DHCP'
+for interface in lo eth0; do
+  if network_start "${interface}" >/dev/null; then fail "desktop: ignored ${interface} failure"; fi
+done
 reject_desktop() {
   if check desktop "${tmp}/release-desktop" 2>"${tmp}/err"; then fail "desktop accepted broken ${1}"; fi
   grep -Fq "$1" "${tmp}/err" || fail "desktop: wrong error for ${1}"
