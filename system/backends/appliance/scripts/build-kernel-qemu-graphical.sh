@@ -39,19 +39,20 @@ docker run --rm --platform linux/amd64 \
     cd "'"${KERNEL_TAR}"'"
     sh /kcfg/patches/apply.sh .
     cp /kcfg/alpenglow-qemu-minimal.config .config
-    cat /kcfg/lz4.config >> .config 2>/dev/null || true
-    cat /kcfg/virt.config >> .config 2>/dev/null || true
-    cat /kcfg/efi.config >> .config 2>/dev/null || true
+    cat /kcfg/lz4.config /kcfg/virt.config /kcfg/efi.config /kcfg/desktop.config >> .config
     if [ "${KERNEL_UNCOMPRESSED:-0}" = "1" ]; then
       cat /kcfg/uncompressed.config >> .config 2>/dev/null || true
     fi
     if [ "${KERNEL_FASTINIT:-0}" = "1" ]; then
       cat /kcfg/fastinit.config >> .config 2>/dev/null || true
     fi
-    echo "CONFIG_DRM_BOCHS_QEMU=y" >> .config
     make ARCH=x86_64 olddefconfig
     ./scripts/config --disable OBJTOOL --disable STACK_VALIDATION --disable UNWINDER_ORC 2>/dev/null || true
     make ARCH=x86_64 olddefconfig
+    for option in EFI_STUB DRM_VIRTIO_GPU INPUT_EVDEV VIRTIO_INPUT VIRTIO_BLK BCACHEFS_FS \
+        INOTIFY_USER PACKET RFKILL CRYPTO_USER_API_HASH CRYPTO_USER_API_SKCIPHER; do
+      grep -qx "CONFIG_${option}=y" .config || { echo "missing built-in ${option}" >&2; exit 1; }
+    done
     echo "→ kernel compile (first run: 10–20 min)..."
     make -j"$(nproc)" ARCH=x86_64 bzImage
     cp arch/x86/boot/bzImage /out/vmlinuz

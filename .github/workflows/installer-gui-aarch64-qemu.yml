@@ -1,0 +1,151 @@
+name: Desktop installer QEMU boot
+
+# Boot both shipped media with their own kernel, dinit services, seat and virtio-gpu.
+# The userland-only smoke in ci.yml does not exercise firmware or the live boot graph.
+# Only test evidence is uploaded. No disk images or releases are published.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths: &desktop-paths
+      - system/installer/**
+      - Cargo.lock
+      - scripts/boot-native.sh
+      - scripts/build-release.sh
+      - scripts/build-x86_64-gui.sh
+      - scripts/build-aarch64-desktop.sh
+      - scripts/build-aarch64-efi-release.sh
+      - scripts/build-aarch64-gui.sh
+      - scripts/build-aarch64-gui-sysroot.sh
+      - scripts/stage-live-installer.sh
+      - scripts/release-assets.sh
+      - scripts/test-release-desktop-boot.py
+      - scripts/lib/assemble-rootfs.sh
+      - scripts/lib/desktop-services.sh
+      - scripts/lib/arm64-kernel-image.sh
+      - scripts/check-release-rootfs.sh
+      - system/backends/appliance/kernel/**
+      - system/backends/appliance/dinit/**
+      - system/backends/appliance/rootfs-overlay/etc/greetd/**
+      - system/backends/appliance/scripts/configure-rootfs.sh
+      - system/backends/appliance/scripts/alpenglow-session-start
+      - system/backends/appliance/scripts/build-kernel-aarch64.sh
+      - system/backends/appliance/scripts/build-kernel-qemu-graphical.sh
+      - system/backends/appliance/scripts/build-cage.sh
+      - system/backends/appliance/scripts/install-graphics-libs.sh
+      - .github/workflows/installer-gui-aarch64-qemu.yml
+  pull_request:
+    paths: *desktop-paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-media-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  boot:
+    name: Alpenglow installer GUI ${{ matrix.arch }} QEMU boot
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, x86_64]
+    env:
+      ALPENGLOW_ARCH: ${{ matrix.arch }}
+      ALPENGLOW_EDITION: desktop
+      ALPENGLOW_REQUIRE_KERNEL_FAT: '1'
+      AARCH64_KERNEL_JOBS: '3'
+      VERSION: v0.1.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # main 2024-09-12
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: false
+          swap-storage: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Install media tools and restrict the formatter to loop devices
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir evidence
+          git rev-parse HEAD > evidence/source.txt
+          if [ "$ALPENGLOW_ARCH" = aarch64 ]; then
+            guest=(qemu-system-arm qemu-efi-aarch64)
+          else
+            guest=(qemu-system-x86 ovmf)
+            git clone --depth 1 https://github.com/softwarecorporation/alpenglowed ../alpenglowed
+            git -C ../alpenglowed rev-parse HEAD > evidence/alpenglowed.txt
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y bc bison build-essential cpio curl dosfstools dwarves flex gdisk \
+            libelf-dev libssl-dev lz4 mtools pkg-config qemu-utils tesseract-ocr tesseract-ocr-eng xorriso zstd "${guest[@]}"
+          sudo tee /usr/local/bin/mkfs.bcachefs >/dev/null <<'SH'
+          #!/bin/sh
+          set -eu
+          for device do :; done
+          printf '%s\n' "$device" | grep -Eq '^/dev/loop[0-9]+(p2)?$'
+          test -b "$device"
+          exec docker run --rm --platform linux/amd64 --device "$device" alpine:3.23 sh -ec 'apk add --no-cache bcachefs-tools >/dev/null; exec mkfs.bcachefs "$@"' sh "$@"
+          SH
+          sudo chmod 755 /usr/local/bin/mkfs.bcachefs
+
+      - name: Setup QEMU binfmt (arm64)
+        if: matrix.arch == 'aarch64'
+        run: |
+          set -eu
+          for attempt in 1 2 3; do
+            if docker run --privileged --rm tonistiigi/binfmt --install arm64; then
+              docker run --rm --platform linux/arm64 alpine:3.21 uname -m
+              exit 0
+            fi
+            echo "binfmt install attempt ${attempt} failed, retrying..."
+            sleep $((attempt * 20))
+          done
+          echo "failed to install arm64 binfmt after 3 attempts" >&2
+          exit 1
+
+      - name: Restore aarch64 desktop kernel cache
+        if: matrix.arch == 'aarch64'
+        uses: actions/cache@v4
+        with:
+          path: build/cross/aarch64/vmlinuz-desktop
+          key: desktop-image-arm64-${{ hashFiles('system/backends/appliance/kernel/**', 'system/backends/appliance/scripts/build-kernel-aarch64.sh', 'scripts/boot-native.sh') }}
+
+      - name: Build and verify the desktop disk and live ISO
+        run: |
+          set -euo pipefail
+          sh scripts/release-assets.sh "$VERSION"
+          sh scripts/verify-release-assets.sh "$VERSION" "desktop-$ALPENGLOW_ARCH" build/release/assets .
+
+      - name: Boot both UEFI guests and check the rendered installer
+        run: |
+          base="build/release/assets/alpenglow-$VERSION-desktop-$ALPENGLOW_ARCH"
+          python3 scripts/test-release-desktop-boot.py "$ALPENGLOW_ARCH" "$base.img.zst" "$base.iso" evidence
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-boot-${{ matrix.arch }}-${{ github.sha }}
+          path: evidence/
+          retention-days: 7

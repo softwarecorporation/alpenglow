@@ -1,12 +1,5 @@
 fn format_disk_size(sectors: u64) -> String {
-    let bytes = sectors.saturating_mul(512);
-    let gib = bytes as f64 / 1024.0 / 1024.0 / 1024.0;
-    if gib >= 1.0 {
-        format!("{gib:.1} GiB")
-    } else {
-        let mib = bytes as f64 / 1024.0 / 1024.0;
-        format!("{mib:.0} MiB")
-    }
+    alpenglow_installer::wizard::human_size(sectors.saturating_mul(512))
 }
 
 fn is_install_disk_name(name: &str) -> bool {
@@ -22,41 +15,183 @@ fn is_install_disk_name(name: &str) -> bool {
 
 #[cfg(feature = "gui")]
 fn main() {
+    use alpenglow_installer::inuse::{disk_name, disks_in_use, InUse};
+    use alpenglow_installer::wizard::{
+        can_continue, check_image, human_size, is_root, page_count, page_range, Readiness, Step,
+    };
     use alpenglow_installer::{
         gpt::GptOutcome, inspect_install_disk, install_image_to_disk_verified, parse_install_args,
-        DiskIdentity,
+        DiskIdentity, InstallPhase, InstallProgress,
     };
     use crepuscularity_gpui::prelude::*;
     use gpui::{bounds, point, size, App, Application, ClickEvent};
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
+    // Calamares-style pages (welcome, disk, summary, install, finished) in a macOS-Installer
+    // look: step sidebar, system-blue Continue, rounded white cards.
     struct InstallerView {
+        step: Step,
         source: PathBuf,
-        target: Option<DiskIdentity>,
+        image: Result<u64, String>,
+        is_root: bool,
         disks: Vec<DiskChoice>,
-        status: String,
+        disk_page: usize,
+        target: Option<DiskIdentity>,
         confirmation: String,
         input_focus: gpui::FocusHandle,
+        status: String,
+        run: Arc<Mutex<InstallRun>>,
+        progress: Option<InstallProgress>,
+        started: Option<Instant>,
+        outcome: Option<Result<u64, String>>,
+        gpt_note: Option<String>,
     }
 
     #[derive(Clone)]
     struct DiskChoice {
         identity: DiskIdentity,
         name: String,
+        in_use: Option<InUse>,
+    }
+
+    fn disk_detail(disk: &DiskIdentity) -> String {
+        format!(
+            "{} · {}",
+            format_disk_size(disk.size_bytes / 512),
+            if disk.removable {
+                "Removable"
+            } else {
+                "Not removable"
+            }
+        )
+    }
+
+    #[derive(Default)]
+    struct InstallRun {
+        progress: Option<InstallProgress>,
+        outcome: Option<Result<u64, String>>,
+        gpt_note: Option<String>,
+    }
+
+    struct SidebarItem {
+        label: String,
+        number: String,
+        current: bool,
+        done: bool,
+    }
+
+    struct Requirement {
+        label: String,
         detail: String,
+        ok: bool,
+        warn: bool,
+    }
+
+    struct DiskCard {
+        index: usize,
+        title: String,
+        detail: String,
+        selected: bool,
+        blocked: bool,
+        reason: String,
     }
 
     impl InstallerView {
         fn new(source: PathBuf, cx: &mut gpui::Context<Self>) -> Self {
-            let disks = discover_disks();
-            Self {
+            let image = check_image(&source);
+            let mut view = Self {
+                step: Step::Welcome,
                 source,
+                image,
+                is_root: is_root(),
+                disks: Vec::new(),
+                disk_page: 0,
                 target: None,
-                disks,
-                status: "Choose a disk to continue.".into(),
                 confirmation: String::new(),
                 input_focus: cx.focus_handle(),
+                status: String::new(),
+                run: Arc::new(Mutex::new(InstallRun::default())),
+                progress: None,
+                started: None,
+                outcome: None,
+                gpt_note: None,
+            };
+            view.disks = view.list_disks();
+            view
+        }
+
+        /// Only offer inspected whole disks from /sys/block, never a command-line preselection.
+        fn list_disks(&self) -> Vec<DiskChoice> {
+            let busy = disks_in_use(&self.source);
+            let mut disks = discover_disks();
+            for disk in &mut disks {
+                disk.in_use = match &busy {
+                    Ok(mounts) => mounts.get(&disk.name).cloned(),
+                    Err(_) => Some(InUse::Unknown),
+                };
+            }
+            disks
+        }
+
+        fn readiness(&self) -> Readiness {
+            Readiness {
+                image_ok: self.image.is_ok(),
+                has_target: self.target.is_some(),
+                confirmed: self
+                    .target
+                    .as_ref()
+                    .is_some_and(|disk| disk.matches_confirmation(&self.confirmation)),
+            }
+        }
+
+        fn goto(&mut self, step: Step, cx: &mut gpui::Context<Self>) {
+            self.step = step;
+            self.confirmation.clear();
+            self.status.clear();
+            cx.notify();
+        }
+
+        fn quit(&mut self, _: &ClickEvent, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+            cx.quit();
+        }
+
+        fn go_back(&mut self, _: &ClickEvent, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+            if self.step.is_busy() {
+                return;
+            }
+            if self.step == Step::Finish {
+                self.target = None;
+                self.disks = self.list_disks();
+                self.goto(Step::Disk, cx);
+            } else if let Some(previous) = self.step.back() {
+                self.goto(previous, cx);
+            }
+        }
+
+        fn primary(
+            &mut self,
+            _: &ClickEvent,
+            window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) {
+            if self.step != Step::Finish && !can_continue(self.step, self.readiness()) {
+                return;
+            }
+            match self.step {
+                Step::Welcome | Step::Disk => {
+                    if let Some(next) = self.step.next() {
+                        self.goto(next, cx);
+                        if next == Step::Review {
+                            self.input_focus.focus(window);
+                        }
+                    }
+                }
+                Step::Review => self.start_install(cx),
+                Step::Finish => self.restart(cx),
+                Step::Install => {}
             }
         }
 
@@ -66,10 +201,31 @@ fn main() {
             _: &mut gpui::Window,
             cx: &mut gpui::Context<Self>,
         ) {
-            self.disks = discover_disks();
+            self.disks = self.list_disks();
+            self.disk_page = self.disk_page.min(page_count(self.disks.len()) - 1);
             self.target = None;
             self.confirmation.clear();
-            self.status = "Choose a disk to continue.".into();
+            self.status.clear();
+            cx.notify();
+        }
+
+        fn prev_page(
+            &mut self,
+            _: &ClickEvent,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) {
+            self.disk_page = self.disk_page.saturating_sub(1);
+            cx.notify();
+        }
+
+        fn next_page(
+            &mut self,
+            _: &ClickEvent,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) {
+            self.disk_page = (self.disk_page + 1).min(page_count(self.disks.len()) - 1);
             cx.notify();
         }
 
@@ -79,9 +235,12 @@ fn main() {
                 cx.notify();
                 return;
             };
+            if disk.in_use.is_some() {
+                return;
+            }
             self.target = Some(disk.identity.clone());
             self.confirmation.clear();
-            self.status = "Review the disk and type its name to confirm.".into();
+            self.status.clear();
             cx.notify();
         }
 
@@ -92,7 +251,7 @@ fn main() {
             cx: &mut gpui::Context<Self>,
         ) {
             let key = &event.keystroke;
-            if key.modifiers.control || key.modifiers.platform {
+            if self.step != Step::Review || key.modifiers.control || key.modifiers.platform {
                 return;
             }
             if key.key == "backspace" {
@@ -105,75 +264,124 @@ fn main() {
             cx.notify();
         }
 
-        fn select_disk_0(
-            &mut self,
-            _: &ClickEvent,
-            _: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
-        ) {
-            self.select_disk(0, cx);
-        }
-
-        fn select_disk_1(
-            &mut self,
-            _: &ClickEvent,
-            _: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
-        ) {
-            self.select_disk(1, cx);
-        }
-
-        fn select_disk_2(
-            &mut self,
-            _: &ClickEvent,
-            _: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
-        ) {
-            self.select_disk(2, cx);
-        }
-
-        fn select_disk_3(
-            &mut self,
-            _: &ClickEvent,
-            _: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
-        ) {
-            self.select_disk(3, cx);
-        }
-
-        fn disk_label(&self, index: usize) -> String {
-            self.disks
-                .get(index)
-                .map(|disk| disk.identity.path.display().to_string())
-                .unwrap_or_default()
-        }
-
-        fn disk_detail(&self, index: usize) -> String {
-            self.disks
-                .get(index)
-                .map(|disk| disk.detail.clone())
-                .unwrap_or_default()
-        }
-
-        fn install(&mut self, _: &ClickEvent, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
-            let Some(target) = self.target.as_ref() else {
-                self.status = "Choose an install target first.".to_string();
+        fn start_install(&mut self, cx: &mut gpui::Context<Self>) {
+            let Some(target) = self.target.clone() else {
+                self.status = "Choose a disk first.".to_string();
                 cx.notify();
                 return;
             };
-            match install_image_to_disk_verified(&self.source, target, &self.confirmation, |_| {}) {
-                Ok((_, GptOutcome::Skipped(reason))) => {
-                    self.status =
-                        format!("Image verified. Backup partition table not moved: {reason}")
-                }
-                Ok((_, GptOutcome::NotGpt)) => {
-                    self.status = "Install failed: the partition table is missing.".into()
-                }
-                Ok((bytes, GptOutcome::Moved { .. } | GptOutcome::AlreadyAtEnd)) => {
-                    self.status = format!("Wrote {bytes} bytes to {}", target.path.display())
-                }
-                Err(err) => self.status = format!("Install failed: {err}"),
+            // The mounts may have changed since the disk was chosen; check again before erasing.
+            let blocked = match (disk_name(&target.path), disks_in_use(&self.source)) {
+                (Some(name), Ok(mut mounts)) => mounts.remove(&name),
+                _ => Some(InUse::Unknown),
+            };
+            if let Some(reason) = blocked {
+                self.disks = self.list_disks();
+                self.target = None;
+                self.confirmation.clear();
+                self.status = format!(
+                    "{}: {}. Refresh and choose a disk again.",
+                    target.path.display(),
+                    reason.label()
+                );
+                self.step = Step::Disk;
+                cx.notify();
+                return;
             }
+            self.run = Arc::new(Mutex::new(InstallRun::default()));
+            self.progress = None;
+            self.outcome = None;
+            self.gpt_note = None;
+            self.started = Some(Instant::now());
+            self.status.clear();
+            self.step = Step::Install;
+            let run = Arc::clone(&self.run);
+            let source = self.source.clone();
+            let confirmation = std::mem::take(&mut self.confirmation);
+            std::thread::spawn(move || {
+                let report = |progress: InstallProgress| {
+                    if let Ok(mut run) = run.lock() {
+                        run.progress = Some(progress);
+                    }
+                };
+                let outcome =
+                    install_image_to_disk_verified(&source, &target, &confirmation, report)
+                        .map_err(|err| err.to_string())
+                        .and_then(|result| match result {
+                            (_, GptOutcome::NotGpt) => {
+                                Err("The partition table is missing.".into())
+                            }
+                            _ => Ok(result),
+                        });
+                // A safely skipped backup partition table is worth mentioning. Write and sync
+                // errors, including failures during relocation, must not report success.
+                let gpt_note = outcome.as_ref().ok().and_then(|(_, gpt)| match gpt {
+                    GptOutcome::Moved { .. } => Some(
+                        "The backup partition table was moved to the end of the disk.".to_string(),
+                    ),
+                    GptOutcome::Skipped(reason) => Some(format!(
+                        "The backup partition table was left where it is ({reason})."
+                    )),
+                    GptOutcome::AlreadyAtEnd | GptOutcome::NotGpt => None,
+                });
+                if let Ok(mut run) = run.lock() {
+                    run.gpt_note = gpt_note;
+                    run.outcome = Some(outcome.map(|(bytes, _)| bytes));
+                }
+            });
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                match this.update(cx, |view, cx| view.poll_install(cx)) {
+                    Ok(false) => {}
+                    _ => break,
+                }
+            })
+            .detach();
+            cx.notify();
+        }
+
+        /// Copies progress from the writer thread; true once the install has finished.
+        fn poll_install(&mut self, cx: &mut gpui::Context<Self>) -> bool {
+            let (progress, outcome, gpt_note) = match self.run.lock() {
+                Ok(run) => (run.progress, run.outcome.clone(), run.gpt_note.clone()),
+                Err(_) => (
+                    None,
+                    Some(Err("the installer thread stopped unexpectedly".to_string())),
+                    None,
+                ),
+            };
+            if progress.is_some() {
+                self.progress = progress;
+            }
+            let finished = outcome.is_some();
+            if finished {
+                self.outcome = outcome;
+                self.gpt_note = gpt_note;
+                self.step = Step::Finish;
+            }
+            cx.notify();
+            finished
+        }
+
+        fn restart(&mut self, cx: &mut gpui::Context<Self>) {
+            // Toybox reboot sends SIGTERM, which tells dinit to halt. SIGINT requests
+            // an orderly reboot through dinit's normal service and disk shutdown.
+            let request = fs::read_link("/proc/1/exe").and_then(|init| {
+                if !init.ends_with("dinit") {
+                    return Err(std::io::Error::other("PID 1 is not dinit"));
+                }
+                std::process::Command::new("/bin/kill")
+                    .args(["-INT", "1"])
+                    .status()
+            });
+            let reason = match request {
+                Ok(status) if status.success() => return,
+                Ok(status) => status.to_string(),
+                Err(err) => err.to_string(),
+            };
+            self.status = format!("Could not restart: {reason}. Restart the computer manually.");
             cx.notify();
         }
     }
@@ -184,33 +392,106 @@ fn main() {
             _window: &mut gpui::Window,
             cx: &mut gpui::Context<Self>,
         ) -> impl IntoElement {
-            let source = self.source.display().to_string();
-            let target = self
+            let step = self.step;
+            let busy = step.is_busy();
+            let sidebar: Vec<SidebarItem> = Step::ALL
+                .iter()
+                .map(|item| SidebarItem {
+                    label: item.title().to_string(),
+                    number: (item.index() + 1).to_string(),
+                    current: *item == step,
+                    done: item.index() < step.index(),
+                })
+                .collect();
+
+            let source_name = self
+                .source
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| self.source.display().to_string());
+            let image_ok = self.image.is_ok();
+            let requirements = vec![
+                Requirement {
+                    label: "Installer image".to_string(),
+                    detail: match &self.image {
+                        Ok(bytes) => format!("{source_name} · {}", human_size(*bytes)),
+                        Err(err) => format!("{} · {err}", self.source.display()),
+                    },
+                    ok: image_ok,
+                    warn: false,
+                },
+                Requirement {
+                    label: "Disks".to_string(),
+                    detail: match self.disks.len() {
+                        0 => {
+                            "None found. Attach a disk, then refresh on the next page.".to_string()
+                        }
+                        1 => "1 disk available".to_string(),
+                        count => format!("{count} disks available"),
+                    },
+                    ok: !self.disks.is_empty(),
+                    warn: self.disks.is_empty(),
+                },
+                Requirement {
+                    label: "Administrator access".to_string(),
+                    detail: if self.is_root {
+                        "Running as root".to_string()
+                    } else {
+                        "Not running as root. Writing to a disk will probably fail.".to_string()
+                    },
+                    ok: self.is_root,
+                    warn: !self.is_root,
+                },
+            ];
+
+            let pages = page_count(self.disks.len());
+            let page = self.disk_page.min(pages - 1);
+            let shown = page_range(self.disks.len(), page);
+            let cards: Vec<DiskCard> = self
+                .disks
+                .iter()
+                .enumerate()
+                .skip(shown.start)
+                .take(shown.len())
+                .map(|(index, disk)| DiskCard {
+                    index,
+                    title: disk.identity.model.clone(),
+                    detail: format!(
+                        "{} · {}",
+                        disk.identity.path.display(),
+                        disk_detail(&disk.identity)
+                    ),
+                    selected: self.target.as_ref() == Some(&disk.identity),
+                    blocked: disk.in_use.is_some(),
+                    reason: disk.in_use.as_ref().map(InUse::label).unwrap_or_default(),
+                })
+                .collect();
+            let has_pager = pages > 1;
+            let can_prev = page > 0;
+            let can_next = page + 1 < pages;
+            let page_label = format!("{}–{} of {}", shown.start + 1, shown.end, self.disks.len());
+            let has_cards = !cards.is_empty();
+
+            let image_label = self.source.display().to_string();
+            let (target_label, target_path) = self
                 .target
                 .as_ref()
                 .map(|disk| {
-                    format!(
-                        "{} — {} — {} — {}",
-                        disk.path.display(),
-                        disk.model,
-                        format_disk_size(disk.size_bytes / 512),
-                        if disk.removable {
-                            "Removable"
-                        } else {
-                            "Not removable"
-                        }
+                    (
+                        format!("{} · {}", disk.model, disk_detail(disk)),
+                        disk.path.display().to_string(),
                     )
                 })
-                .unwrap_or_else(|| "No target disk selected".to_string());
+                .unwrap_or_else(|| ("No disk selected".to_string(), String::new()));
             let required_name = self
                 .target
                 .as_ref()
                 .and_then(|disk| disk.path.file_name())
                 .and_then(|name| name.to_str())
-                .unwrap_or("")
+                .unwrap_or_default()
                 .to_string();
             let confirmation_text = if self.confirmation.is_empty() {
-                "Click here and type the device name".to_string()
+                "Type the device name".to_string()
             } else {
                 self.confirmation.clone()
             };
@@ -220,122 +501,286 @@ fn main() {
                 .border_1()
                 .p_2()
                 .child(confirmation_text);
+
+            let written = self.progress.map(|p| p.written).unwrap_or(0);
+            let percent = self.progress.and_then(|p| p.percent());
+            let filled_segments = percent.map(usize::from).unwrap_or(0);
+            let segments: Vec<bool> = (0..100).map(|index| index < filled_segments).collect();
+            let verifying = self
+                .progress
+                .is_some_and(|p| p.phase == InstallPhase::Verifying);
+            let progress_title = match (verifying, percent) {
+                (false, Some(percent)) => format!("Writing Alpenglow… {percent}%"),
+                (false, None) => "Writing Alpenglow…".to_string(),
+                (true, Some(percent)) => format!("Verifying the disk… {percent}%"),
+                (true, None) => "Verifying the disk…".to_string(),
+            };
+            let progress_detail = {
+                let done = human_size(written);
+                let mut parts = vec![match (verifying, self.progress.and_then(|p| p.total)) {
+                    (true, Some(total)) => {
+                        format!("{done} of {} read back and checked", human_size(total))
+                    }
+                    (false, Some(total)) => format!("{done} of {}", human_size(total)),
+                    (_, None) => format!("{done} written"),
+                }];
+                if let Some(started) = self.started {
+                    let seconds = started.elapsed().as_secs_f64();
+                    if seconds >= 2.0 && written > 0 && !verifying {
+                        parts.push(format!(
+                            "{}/s",
+                            human_size((written as f64 / seconds) as u64)
+                        ));
+                    }
+                }
+                parts.join(" · ")
+            };
+
+            let (finish_ok, finish_title, finish_detail) = match &self.outcome {
+                Some(Ok(bytes)) => (
+                    true,
+                    "Alpenglow is installed".to_string(),
+                    format!(
+                        "Wrote {} to {target_path} and checked it.{} Remove the installation media, then restart to start Alpenglow.",
+                        human_size(*bytes),
+                        self.gpt_note
+                            .as_ref()
+                            .map(|note| format!(" {note}"))
+                            .unwrap_or_default()
+                    ),
+                ),
+                Some(Err(err)) => (
+                    false,
+                    "The installation failed".to_string(),
+                    format!("{err}. The disk may be partly written and will not start Alpenglow. You can go back and try again."),
+                ),
+                None => (false, String::new(), String::new()),
+            };
+
             let status = self.status.clone();
-            let has_target = self.target.is_some();
-            let can_install = has_target && self.confirmation == required_name;
-            let disk_0 = self.disk_label(0);
-            let disk_0_detail = self.disk_detail(0);
-            let disk_1 = self.disk_label(1);
-            let disk_1_detail = self.disk_detail(1);
-            let disk_2 = self.disk_label(2);
-            let disk_2_detail = self.disk_detail(2);
-            let disk_3 = self.disk_label(3);
-            let disk_3_detail = self.disk_detail(3);
-            let has_disk_0 = self.disks.first().is_some();
-            let has_disk_1 = self.disks.get(1).is_some();
-            let has_disk_2 = self.disks.get(2).is_some();
-            let has_disk_3 = self.disks.get(3).is_some();
-            let content = view! {r#"
-                div bg-[#000000] text-[#ededed] p-4 flex flex-col items-center font-[Geist]
-                    div bg-[#050505] border border-[#262626] rounded shadow-lg w-[940px] flex flex-col overflow-hidden
-                        div border-b border-[#262626] h-14 px-6 flex flex-row items-center gap-3
-                            div bg-[#ffffff] rounded w-4 h-4
-                            div text-lg font-semibold
-                                "Alpenglow Installer"
-                        div p-4 flex flex-col gap-2
-                            div flex flex-row items-center gap-3
-                                div bg-[#ffffff] text-[#000000] rounded px-4 py-2 text-sm font-bold
-                                    "1 Choose disk"
-                                div border border-[#333333] text-[#a1a1a1] rounded px-4 py-2 text-sm
-                                    "2 Review"
-                                div border border-[#333333] text-[#a1a1a1] rounded px-4 py-2 text-sm
-                                    "3 Install"
-                            div flex flex-row items-end justify-between gap-6
-                                div text-3xl font-bold
-                                    "Select disk"
-                                div text-sm text-[#9a9a9a]
-                                    "This will overwrite the selected disk."
-                            div border border-[#2f2f2f] rounded overflow-hidden flex flex-col
-                                div bg-[#101010] border-b border-[#2f2f2f] px-5 py-2 flex flex-row items-center justify-between
-                                    div flex flex-col gap-1
-                                        div text-sm font-semibold
-                                            "Available disks"
-                                        div text-xs text-[#8a8a8a]
-                                            "Detected from /sys/block"
-                                    button border border-[#3a3a3a] bg-[#050505] text-[#ededed] rounded px-4 py-2 text-xs @click=refresh_disks
-                                        "Refresh"
-                                if {has_disk_0}
-                                    button bg-[#050505] text-[#ededed] border-b border-[#262626] px-5 py-3 flex flex-row items-center justify-between @click=select_disk_0
-                                        div flex flex-col gap-1
-                                            div text-base font-semibold
-                                                "{disk_0}"
-                                            div text-xs text-[#8a8a8a]
-                                                "{disk_0_detail}"
-                                        div border border-[#3a3a3a] rounded px-3 py-1 text-xs text-[#d4d4d4]
-                                            "Choose"
-                                if {has_disk_1}
-                                    button bg-[#050505] text-[#ededed] border-b border-[#262626] px-5 py-3 flex flex-row items-center justify-between @click=select_disk_1
-                                        div flex flex-col gap-1
-                                            div text-base font-semibold
-                                                "{disk_1}"
-                                            div text-xs text-[#8a8a8a]
-                                                "{disk_1_detail}"
-                                        div border border-[#3a3a3a] rounded px-3 py-1 text-xs text-[#d4d4d4]
-                                            "Choose"
-                                if {has_disk_2}
-                                    button bg-[#050505] text-[#ededed] border-b border-[#262626] px-5 py-3 flex flex-row items-center justify-between @click=select_disk_2
-                                        div flex flex-col gap-1
-                                            div text-base font-semibold
-                                                "{disk_2}"
-                                            div text-xs text-[#8a8a8a]
-                                                "{disk_2_detail}"
-                                        div border border-[#3a3a3a] rounded px-3 py-1 text-xs text-[#d4d4d4]
-                                            "Choose"
-                                if {has_disk_3}
-                                    button bg-[#050505] text-[#ededed] px-5 py-3 flex flex-row items-center justify-between @click=select_disk_3
-                                        div flex flex-col gap-1
-                                            div text-base font-semibold
-                                                "{disk_3}"
-                                            div text-xs text-[#8a8a8a]
-                                                "{disk_3_detail}"
-                                        div border border-[#3a3a3a] rounded px-3 py-1 text-xs text-[#d4d4d4]
-                                            "Choose"
-                            div border border-[#2f2f2f] rounded p-4 flex flex-col gap-2
+            let has_status = !status.is_empty();
+            let at_finish = step == Step::Finish;
+            let show_quit = !busy && !at_finish;
+            let show_back = !busy && !at_finish && step.back().is_some();
+            let show_finish_quit = at_finish;
+            let show_finish_back = at_finish && !finish_ok;
+            let show_primary = !busy && (!at_finish || finish_ok);
+            let primary_enabled = at_finish || can_continue(step, self.readiness());
+            let primary_label = match step {
+                Step::Review => "Install",
+                Step::Finish => "Restart",
+                _ => "Continue",
+            };
+            let hint = match step {
+                Step::Welcome => "Nothing is changed until you click Install.",
+                Step::Disk => "Choose where Alpenglow will be installed.",
+                Step::Review => "The disk is erased as soon as you click Install.",
+                Step::Install => "Keep this computer powered on and connected.",
+                Step::Finish => "",
+            };
+
+            view! {r#"
+                div bg-[#000000] text-[#ededed] size-full flex flex-row font-[Geist]
+                    div bg-[#070707] border-r border-[#262626] w-[232px] flex-none flex flex-col px-4 py-6 gap-6
+                        div flex flex-row items-center gap-3 px-2
+                            div bg-[#ff79c6] rounded-[10px] w-9 h-9 flex items-center justify-center text-[#0b0b0b] text-lg font-bold
+                                "▲"
+                            div flex flex-col
+                                div text-base font-semibold text-[#ededed]
+                                    "Alpenglow"
                                 div text-xs text-[#8a8a8a]
-                                    "Source"
-                                div text-sm text-[#ededed]
-                                    "{source}"
-                                div text-xs text-[#8a8a8a]
-                                    "Target"
-                                div text-sm text-[#ededed]
-                                    "{target}"
-                                if {has_target}
-                                    div text-sm text-[#fca5a5]
-                                        "Everything on this disk will be destroyed. Type {required_name} to confirm:"
+                                    "Installer"
+                        div flex flex-col gap-1
+                            for item in {sidebar.into_iter()}
+                                div flex flex-row items-center gap-3 px-3 py-2 rounded-lg when:{item.current}="bg-[#171717]"
+                                    if {item.done}
+                                        div bg-[#bd93f9] text-[#0b0b0b] rounded-full w-5 h-5 flex items-center justify-center text-xs font-bold
+                                            "✓"
+                                    else if {item.current}
+                                        div bg-[#0c0c0c] border-2 border-[#bd93f9] text-[#bd93f9] rounded-full w-5 h-5 flex items-center justify-center text-xs font-bold
+                                            "{item.number}"
+                                    else
+                                        div border border-[#3a3a3a] text-[#6a6a6a] rounded-full w-5 h-5 flex items-center justify-center text-xs
+                                            "{item.number}"
+                                    if {item.current}
+                                        div text-sm font-semibold text-[#ededed]
+                                            "{item.label}"
+                                    else
+                                        div text-sm text-[#a1a1a1]
+                                            "{item.label}"
+                    div flex flex-col flex-1 h-full
+                        div flex flex-col flex-1 px-12 py-10 gap-6 overflow-hidden
+                            if {step == Step::Welcome}
+                                div flex flex-col gap-6
+                                    div flex flex-col gap-2
+                                        div text-3xl font-semibold
+                                            "Install Alpenglow"
+                                        div text-base text-[#8a8a8a]
+                                            "This writes Alpenglow to a disk of your choice. It takes a few minutes."
+                                    div bg-[#0c0c0c] rounded-xl border border-[#262626] shadow-sm flex flex-col overflow-hidden
+                                        for req in {requirements.into_iter()}
+                                            div flex flex-row items-center gap-4 px-5 py-4 border-b border-[#1a1a1a]
+                                                if {req.ok}
+                                                    div bg-[#50fa7b] text-[#0b0b0b] rounded-full w-6 h-6 flex items-center justify-center text-sm font-bold
+                                                        "✓"
+                                                else if {req.warn}
+                                                    div bg-[#ffb86c] text-[#0b0b0b] rounded-full w-6 h-6 flex items-center justify-center text-sm font-bold
+                                                        "!"
+                                                else
+                                                    div bg-[#ff5555] text-[#0b0b0b] rounded-full w-6 h-6 flex items-center justify-center text-sm font-bold
+                                                        "✕"
+                                                div flex flex-col gap-1
+                                                    div text-sm font-semibold
+                                                        "{req.label}"
+                                                    div text-xs text-[#8a8a8a]
+                                                        "{req.detail}"
+                            else if {step == Step::Disk}
+                                div flex flex-col gap-6
+                                    div flex flex-row items-end justify-between gap-6
+                                        div flex flex-col gap-2
+                                            div text-3xl font-semibold
+                                                "Select a disk"
+                                            div text-base text-[#8a8a8a]
+                                                "Alpenglow is installed on the disk you choose. Everything on it is erased."
+                                        button bg-[#0c0c0c] border border-[#333333] shadow-sm rounded-md px-4 py-1 text-sm text-[#ededed] @click=refresh_disks
+                                            "Refresh"
+                                    if {has_cards}
+                                        div flex flex-col gap-3
+                                            for card in {cards.into_iter()}
+                                                if {card.blocked}
+                                                    div bg-[#080808] rounded-xl border border-[#1f1f1f] px-4 py-3 flex flex-row items-center gap-4
+                                                        div bg-[#141414] rounded-lg w-12 h-9 flex items-center justify-center
+                                                            div bg-[#3a3a3a] rounded-full w-2 h-2
+                                                        div flex flex-col gap-1 flex-1
+                                                            div text-base text-[#6a6a6a]
+                                                                "{card.title}"
+                                                            div text-xs text-[#555555]
+                                                                "{card.detail}"
+                                                        div border border-[#4a3a1a] bg-[#1b150b] text-[#ffb86c] rounded-md px-3 py-1 text-xs
+                                                            "{card.reason}"
+                                                else
+                                                    button bind:id={("installer-disk", card.index)} bg-[#0c0c0c] rounded-xl border border-[#262626] shadow-sm px-4 py-3 flex flex-row items-center gap-4 class:border-2={card.selected} class:border-[#bd93f9]={card.selected} @click={cx.listener(move |this, _: &ClickEvent, _, cx| this.select_disk(card.index, cx))}
+                                                        div bg-[#1c1c1f] rounded-lg w-12 h-9 flex items-center justify-center
+                                                            div bg-[#6a6a6a] rounded-full w-2 h-2
+                                                        div flex flex-col gap-1 flex-1
+                                                            div text-base font-semibold
+                                                                "{card.title}"
+                                                            div text-xs text-[#8a8a8a]
+                                                                "{card.detail}"
+                                                        if {card.selected}
+                                                            div bg-[#bd93f9] text-[#0b0b0b] rounded-full w-6 h-6 flex items-center justify-center text-sm font-bold
+                                                                "✓"
+                                            if {has_pager}
+                                                div flex flex-row items-center justify-between px-1
+                                                    div text-xs text-[#8a8a8a]
+                                                        "{page_label}"
+                                                    div flex flex-row items-center gap-2
+                                                        if {can_prev}
+                                                            button bg-[#0c0c0c] border border-[#333333] shadow-sm rounded-md px-3 py-1 text-xs @click=prev_page
+                                                                "‹ Previous"
+                                                        else
+                                                            div bg-[#050505] border border-[#262626] rounded-md px-3 py-1 text-xs text-[#555555]
+                                                                "‹ Previous"
+                                                        if {can_next}
+                                                            button bg-[#0c0c0c] border border-[#333333] shadow-sm rounded-md px-3 py-1 text-xs @click=next_page
+                                                                "Next ›"
+                                                        else
+                                                            div bg-[#050505] border border-[#262626] rounded-md px-3 py-1 text-xs text-[#555555]
+                                                                "Next ›"
+                                    else
+                                        div bg-[#0c0c0c] rounded-xl border border-[#262626] px-5 py-8 flex flex-col items-center gap-2
+                                            div text-base font-semibold
+                                                "No disks found"
+                                            div text-sm text-[#8a8a8a]
+                                                "Attach a disk and choose Refresh."
+                            else if {step == Step::Review}
+                                div flex flex-col gap-3
+                                    div flex flex-col gap-2
+                                        div text-3xl font-semibold
+                                            "Ready to install"
+                                        div text-base text-[#8a8a8a]
+                                            "Review your choices. Nothing is written until you click Install."
+                                    div bg-[#0c0c0c] rounded-xl border border-[#262626] shadow-sm flex flex-col overflow-hidden
+                                        div flex flex-row items-center justify-between px-5 py-4 border-b border-[#1a1a1a]
+                                            div text-sm text-[#8a8a8a]
+                                                "Image"
+                                            div text-sm font-semibold
+                                                "{image_label}"
+                                        div flex flex-row items-center justify-between px-5 py-4 border-b border-[#1a1a1a]
+                                            div text-sm text-[#8a8a8a]
+                                                "Disk"
+                                            div flex flex-col items-end gap-1
+                                                div text-sm font-semibold
+                                                    "{target_label}"
+                                                div text-xs text-[#8a8a8a]
+                                                    "{target_path}"
+                                        div flex flex-row items-center justify-between px-5 py-4
+                                            div text-sm text-[#8a8a8a]
+                                                "Action"
+                                            div text-sm font-semibold
+                                                "Erase the disk, install Alpenglow, check the result"
+                                    div bg-[#1b150b] border border-[#4a3a1a] rounded-xl px-5 py-4 flex flex-row items-center gap-4
+                                        div bg-[#ffb86c] text-[#0b0b0b] rounded-full w-6 h-6 flex items-center justify-center text-sm font-bold
+                                            "!"
+                                        div text-sm text-[#ffb86c]
+                                            "Everything on this disk will be permanently erased. Type {required_name} to confirm."
                                     {confirmation_input}
-                                div text-xs text-[#8a8a8a]
-                                    "Status"
-                                div text-sm text-[#ededed]
-                                    "{status}"
-                            div border-t border-[#262626] pt-4 flex flex-row items-center justify-between
-                                div text-xs text-[#777777]
-                                    "No changes are made until Install is clicked."
-                                if {can_install}
-                                    button bg-[#ffffff] text-[#000000] font-bold rounded px-6 py-3 @click=install
-                                        "Install"
-                                else if {has_target}
-                                    div text-sm text-[#888888]
-                                        "Type the device name to continue"
+                            else if {step == Step::Install}
+                                div flex flex-col gap-6
+                                    div flex flex-col gap-2
+                                        div text-3xl font-semibold
+                                            "Installing Alpenglow"
+                                        div text-base text-[#8a8a8a]
+                                            "This takes a few minutes. Do not turn off or unplug this computer."
+                                    div bg-[#0c0c0c] rounded-xl border border-[#262626] shadow-sm px-6 py-6 flex flex-col gap-4
+                                        div text-base font-semibold
+                                            "{progress_title}"
+                                        div bg-[#1f1f1f] rounded-full h-2 w-full flex flex-row overflow-hidden
+                                            for filled in {segments.into_iter()}
+                                                div flex-1 h-full when:{filled}="bg-[#bd93f9]"
+                                        div text-xs text-[#8a8a8a]
+                                            "{progress_detail}"
+                            else
+                                div flex flex-col items-center gap-4 pt-10
+                                    if {finish_ok}
+                                        div bg-[#50fa7b] text-[#0b0b0b] rounded-full w-20 h-20 flex items-center justify-center text-4xl font-bold
+                                            "✓"
+                                    else
+                                        div bg-[#ff5555] text-[#0b0b0b] rounded-full w-20 h-20 flex items-center justify-center text-4xl font-bold
+                                            "✕"
+                                    div text-3xl font-semibold
+                                        "{finish_title}"
+                                    div text-base text-[#8a8a8a] text-center max-w-[560px]
+                                        "{finish_detail}"
+                        div border-t border-[#262626] bg-[#050505] px-8 py-4 flex flex-row items-center justify-between gap-4
+                            div flex flex-row items-center gap-4
+                                if {show_quit}
+                                    button bg-[#0c0c0c] border border-[#333333] shadow-sm rounded-md px-4 py-1 text-sm @click=quit
+                                        "Quit"
+                                if {has_status}
+                                    div text-sm text-[#ff5555]
+                                        "{status}"
                                 else
-                                    div text-sm text-[#888888]
-                                        "Choose a disk to continue"
-            "#};
-            gpui::div()
-                .id("installer-scroll")
-                .size_full()
-                .bg(gpui::black())
-                .overflow_y_scroll()
-                .child(content)
+                                    div text-xs text-[#6a6a6a]
+                                        "{hint}"
+                            div flex flex-row items-center gap-3
+                                if {show_finish_back}
+                                    button bg-[#0c0c0c] border border-[#333333] shadow-sm rounded-md px-4 py-1 text-sm @click=go_back
+                                        "Go Back"
+                                if {show_finish_quit}
+                                    button bg-[#0c0c0c] border border-[#333333] shadow-sm rounded-md px-4 py-1 text-sm @click=quit
+                                        "Quit"
+                                if {show_back}
+                                    button bg-[#0c0c0c] border border-[#333333] shadow-sm rounded-md px-4 py-1 text-sm @click=go_back
+                                        "Go Back"
+                                if {show_primary}
+                                    if {primary_enabled}
+                                        button bg-[#bd93f9] text-[#0b0b0b] rounded-md px-5 py-1 text-sm font-semibold @click=primary
+                                            "{primary_label}"
+                                    else
+                                        div bg-[#2a2a2a] text-[#6a6a6a] rounded-md px-5 py-1 text-sm font-semibold
+                                            "{primary_label}"
+            "#}
         }
     }
 
@@ -357,20 +802,10 @@ fn main() {
                     let name = entry.file_name().to_string_lossy().to_string();
                     let path = PathBuf::from("/dev").join(&name);
                     let identity = inspect_install_disk(&path).ok()?;
-                    let detail = format!(
-                        "{} - {} - {}",
-                        identity.model,
-                        format_disk_size(identity.size_bytes / 512),
-                        if identity.removable {
-                            "Removable"
-                        } else {
-                            "Not removable"
-                        }
-                    );
                     Some(DiskChoice {
                         identity,
                         name,
-                        detail,
+                        in_use: None,
                     })
                 }));
             }
@@ -391,7 +826,7 @@ fn main() {
             "Alpenglow Installer",
             Some(gpui::WindowBounds::Windowed(bounds(
                 point(gpui::px(140.), gpui::px(64.)),
-                size(gpui::px(1040.), gpui::px(700.)),
+                size(gpui::px(980.), gpui::px(660.)),
             ))),
             Some(size(gpui::px(940.), gpui::px(620.))),
         );

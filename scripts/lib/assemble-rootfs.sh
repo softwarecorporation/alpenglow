@@ -17,6 +17,16 @@ restart = yes
 depends-on = mount-filesystems
 SHELL
 
+  if [ "${GRAPHICAL:-0}" = 1 ] && [ "${ZIG_INIT:-0}" != 1 ]; then
+    # The shell init already mounted /dev, /dev/shm and /run. Mounting over
+    # them a second time hides shared memory and the runtime directories.
+    cat > "${ROOTFS_DIR}/etc/dinit.d/mount-filesystems" << 'MOUNT'
+type = scripted
+command = /bin/sh -ec "mkdir -p /dev/pts /run/user; mount -t devpts devpts /dev/pts"
+restart = no
+MOUNT
+    return
+  fi
   cat > "${ROOTFS_DIR}/etc/dinit.d/mount-filesystems" << 'MOUNT'
 type = scripted
 command = /bin/toybox sh -c "/bin/toybox mount -t proc proc /proc; /bin/toybox mount -t sysfs sysfs /sys; /bin/toybox mount -t devtmpfs devtmpfs /dev; /bin/toybox mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run"
@@ -163,8 +173,10 @@ fi
 /bin/toybox mkdir -p /state
 # Try to mount state partition (if available)
 state_dev=""
+live=0
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
+    alpenglow.live=1) live=1 ;;
     alpenglow.state=LABEL=*) state_dev="/dev/disk/by-label/${arg#alpenglow.state=LABEL=}" ;;
     alpenglow.state=*) state_dev="${arg#alpenglow.state=}" ;;
   esac
@@ -172,7 +184,7 @@ done
 if [ -z "$state_dev" ]; then
   state_dev="/dev/disk/by-label/alpenglow-state"
 fi
-if [ -b "$state_dev" ]; then
+if [ "$live" = 0 ] && [ -b "$state_dev" ]; then
   /bin/toybox mount -t bcachefs -o rw,nosuid,nodev "$state_dev" /state 2>/dev/null && echo "Mounted state: $state_dev"
 fi
 echo ""
@@ -528,13 +540,11 @@ _native_service_runnable() (
     alpenglowed) _native_executable /usr/bin/alpenglowed-bin || _native_executable /usr/bin/alpenglowed || return 1 ;;
     alpenglowed-lite) _native_executable /usr/bin/alpenglowed-lite || return 1 ;;
     networking)
-      if [ "${command}" = /bin/toybox ]; then
-        toybox_has ifconfig || return 1
-        if [ "${applet}" = udhcpc ]; then
-          toybox_has route && _native_executable /usr/share/udhcpc/default.script || return 1
-        else
-          _native_executable /usr/sbin/sdhcp || return 1
-        fi
+      toybox_has ifconfig || return 1
+      if [ "${command}" = /bin/toybox ] && [ "${applet}" = udhcpc ]; then
+        toybox_has route && _native_executable /usr/share/udhcpc/default.script || return 1
+      else
+        _native_executable /usr/sbin/sdhcp || return 1
       fi
       ;;
   esac
@@ -612,6 +622,9 @@ _assemble_production_rootfs() {
     sh "${BACKEND_DIR}/scripts/configure-rootfs.sh" "${ROOTFS_DIR}"
 
   _assemble_qemu_serial_login
+  if grep -qx 'depends-on = iwd' "${ROOTFS_DIR}/etc/dinit.d/boot"; then
+    sh "${ROOT_DIR}/scripts/lib/desktop-services.sh" "${ROOTFS_DIR}" installed
+  fi
 
   if [ ! -f "${ROOTFS_DIR}/etc/dinit.d/mount-filesystems" ]; then
     _assemble_qemu_mount_units

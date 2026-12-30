@@ -5,6 +5,7 @@ ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 export ALPENGLOW_EDITION="${1:?edition required}"
 VERSION="${2:?version required}"
 INSTALLER="${3:?installer required}"
+GUI_INSTALLER="${4:-}"
 . "${ROOT_DIR}/scripts/edition-resolve.sh"
 . "${ROOT_DIR}/scripts/lib/initramfs-codec-identity.sh"
 EDITION="${ALPENGLOW_SKU}"
@@ -56,6 +57,8 @@ done
 test -x "${INSTALLER}"
 file -b "${INSTALLER}" | grep -q '^ELF 64-bit LSB .*aarch64' || { echo "not an aarch64 installer: ${INSTALLER}" >&2; exit 1; }
 if [ "${EDITION}" = desktop ]; then
+  test -x "${GUI_INSTALLER}" || { echo 'missing aarch64 desktop installer GUI' >&2; exit 1; }
+  file -b "${GUI_INSTALLER}" | grep -q '^ELF 64-bit LSB .*aarch64' || { echo "not an aarch64 installer: ${GUI_INSTALLER}" >&2; exit 1; }
   sh "${ROOT_DIR}/scripts/build-aarch64-desktop.sh" "${EDITION}"
   KERNEL="${ARM_DIR}/vmlinuz-${EDITION}"
   INITRAMFS="${ARM_DIR}/initramfs-${EDITION}.cpio.gz"
@@ -148,25 +151,11 @@ sha256_file "${COMPRESSED_IMAGE}"
 LIVE_ROOT="$(mktemp -d)"
 echo "==> Packing live installer initramfs"
 ( cd "${LIVE_ROOT}" && gzip -dc "${INITRAMFS}" | cpio -idm 2>/dev/null )
-mkdir -p "${LIVE_ROOT}/usr/bin"
-cp "${INSTALLER}" "${LIVE_ROOT}/usr/bin/alpenglow-install"
+sh "${ROOT_DIR}/scripts/stage-live-installer.sh" "${LIVE_ROOT}" "${COMPRESSED_IMAGE}" "${INSTALLER}" "${GUI_INSTALLER}"
 if [ "${EDITION}" = desktop ]; then
-  mkdir -p "${LIVE_ROOT}/run/alpenglow"
-  cp "${COMPRESSED_IMAGE}" "${LIVE_ROOT}/run/alpenglow/alpenglow.img.zst"
+  docker run --rm --platform linux/arm64 --network none -v "${LIVE_ROOT}:/live:ro" alpine:3.21 \
+    chroot /live /lib/ld-musl-aarch64.so.1 --list /usr/bin/alpenglow-install-gui
 else
-  # Both appliance inits mount tmpfs over /run. Expose the installer's
-  # default source only after dinit's final mount, without copying it twice.
-  mkdir -p "${LIVE_ROOT}/usr/share/alpenglow"
-  cp "${COMPRESSED_IMAGE}" "${LIVE_ROOT}/usr/share/alpenglow/alpenglow.img.zst"
-  cat > "${LIVE_ROOT}/etc/dinit.d/live-installer" <<'EOF'
-type = scripted
-command = /bin/sh -ec "/bin/mkdir -p /run/alpenglow; /bin/ln -s /usr/share/alpenglow/alpenglow.img.zst /run/alpenglow/alpenglow.img.zst; test -s /run/alpenglow/alpenglow.img.zst"
-depends-on = mount-filesystems
-restart = no
-EOF
-  for service in boot shell-ttyAMA0; do
-    echo 'depends-on = live-installer' >> "${LIVE_ROOT}/etc/dinit.d/${service}"
-  done
   sh "${ROOT_DIR}/scripts/check-release-rootfs.sh" "${LIVE_ROOT}"
 fi
 python3 "${ROOT_DIR}/scripts/check-release-architecture.py" aarch64 "${LIVE_ROOT}" "${KERNEL}"

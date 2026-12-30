@@ -181,7 +181,9 @@ build_dinit() {
 
 [ -f "${OUT_DIR}/toybox" ] || build_toybox
 [ -f "${OUT_DIR}/state-tools/busybox" ] && [ -f "${OUT_DIR}/state-tools/blkid" ] && [ -f "${OUT_DIR}/state-tools/lib/ld-musl-${ARCH}.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libblkid.so.1" ] && [ -f "${OUT_DIR}/state-tools/lib/libeconf.so.0" ] || build_state_tools
-[ -f "${OUT_DIR}/dinit" ] || build_dinit
+if [ ! -f "${OUT_DIR}/dinit" ] || { [ "${GRAPHICAL}" = 1 ] && [ ! -x "${OUT_DIR}/dinit-install/sbin/shutdown" ]; }; then
+  build_dinit
+fi
 . "${ROOT_DIR}/scripts/lib/toybox-safety.sh"
 # The host may be macOS. Inspect the target binary once, then reuse the exact
 # applet list for both the safety gate and service selection.
@@ -344,45 +346,9 @@ fi
 
 # Build userspace services
 BUILD_SERVICES="${BUILD_SERVICES:-0}"
-if [ "${BUILD_SERVICES}" = "1" ]; then
-  echo "→ Building userspace services..."
-  # iwd — modern WiFi daemon (static musl)
-  docker run --rm --platform "${DOCKER_PLATFORM}" -v "${OUT_DIR}:/out" alpine:3.21 sh -c '
-    set -e
-    apk add --no-cache gcc musl-dev make curl tar xz linux-headers pkgconf >/dev/null 2>&1
-    IWD_VERSION="2.18"
-    cd /tmp
-    curl -fsSL "https://www.kernel.org/pub/linux/network/wireless/iwd-${IWD_VERSION}.tar.xz" -o iwd.tar.xz 2>/dev/null
-    tar -xf iwd.tar.xz
-    cd "iwd-${IWD_VERSION}"
-    ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
-      --disable-systemd --disable-dbus --enable-static --disable-shared \
-      --enable-wired --enable-tools=no \
-      CC="gcc" CFLAGS="-static -Os -s" >/dev/null 2>&1
-    make -j$(nproc) >/dev/null 2>&1
-    make install DESTDIR=/out/iwd >/dev/null 2>&1
-  ' 2>&1
-  if [ -f "${OUT_DIR}/iwd/usr/libexec/iwd" ]; then
-    echo "  iwd: ${OUT_DIR}/iwd/usr/libexec/iwd"
-  fi
-
-  # greetd — login greeter (Rust, static musl)
-  docker run --rm --platform "${DOCKER_PLATFORM}" -e "ARCH=${ARCH}" -v "${OUT_DIR}:/out" -v "${ROOT_DIR}/..:/host" alpine:3.21 sh -c '
-    set -e
-    apk add --no-cache curl tar xz gcc musl-dev rust cargo >/dev/null 2>&1
-    GRETD_VERSION="0.10.3"
-    cd /tmp
-    curl -fsSL "https://gitlab.com/mobian1/greetd/-/archive/v${GRETD_VERSION}/greetd-v${GRETD_VERSION}.tar.gz" -o greetd.tar.gz 2>/dev/null
-    tar -xf greetd.tar.gz
-    cd "greetd-v${GRETD_VERSION}"
-    RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes" \
-    cargo build --release --target "${ARCH}-unknown-linux-musl"
-    mkdir -p /out/greetd/usr/bin
-    cp "target/${ARCH}-unknown-linux-musl/release/greetd" /out/greetd/usr/bin/
-  ' 2>&1
-  if [ -f "${OUT_DIR}/greetd/usr/bin/greetd" ]; then
-    echo "  greetd: ${OUT_DIR}/greetd/usr/bin/greetd"
-  fi
+if [ "${BUILD_SERVICES}" = "1" ] && [ "${GRAPHICAL}" = "1" ]; then
+  # Keep iwd, greetd and the kiosk compositor on the same Alpine musl runtime.
+  sh "${BACKEND_DIR}/scripts/build-cage.sh" "${OUT_DIR}"
 fi
 
 # Network services the edition's world file asks for (editions.toml
@@ -499,7 +465,9 @@ if [ "${GRAPHICAL}" = "1" ]; then
   echo "  alpenglowed: ${ALPENGLOWED_GLIBC_BIN}"
 
   # glibc Mesa/Vulkan/EGL libs from Debian
-  if [ ! -f "${OUT_DIR}/glibc-libs/lib/x86_64-linux-gnu/libvulkan.so.1" ] || [ "$(cat "${OUT_DIR}/glibc-libs/.graphics-backend" 2>/dev/null || true)" != "${GRAPHICS_BACKEND}" ]; then
+  # GPUI enables X11 xkb support; rebuild caches that predate those libraries.
+  if [ ! -f "${OUT_DIR}/glibc-libs/lib/x86_64-linux-gnu/libvulkan.so.1" ] || [ "$(cat "${OUT_DIR}/glibc-libs/.graphics-backend" 2>/dev/null || true)" != "${GRAPHICS_BACKEND}" ] ||
+     [ ! -f "${OUT_DIR}/glibc-libs/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0" ] || [ ! -f "${OUT_DIR}/glibc-libs/lib/x86_64-linux-gnu/libxcb-xkb.so.1" ]; then
     sh "${BACKEND_DIR}/scripts/install-graphics-libs.sh" "${OUT_DIR}" "${GRAPHICS_BACKEND}"
   fi
   echo "  graphics libs: ${OUT_DIR}/glibc-libs (${GRAPHICS_BACKEND})"
@@ -514,7 +482,7 @@ mkdir -p "${ROOTFS_DIR}/bin" "${ROOTFS_DIR}/sbin" "${ROOTFS_DIR}/etc" "${ROOTFS_
 cp "${OUT_DIR}/toybox" "${ROOTFS_DIR}/bin/toybox"
 for applet in sh ls cat cp mv rm mkdir rmdir ln mount umount ps kill sleep echo test \
   basename dirname chmod chown touch clear printf yes false true head tail sort wc cut \
-  tr od strings uniq diff sed grep find xargs dd df du stat id whoami hostname \
+  od strings uniq diff sed grep find xargs dd df du stat id whoami hostname \
   dmesg modprobe insmod switch_root getty login more less tar gzip gunzip zcat bzcat \
   date cal reboot halt poweroff syslogd crond logger; do
   ln -sf /bin/toybox "${ROOTFS_DIR}/bin/${applet}" 2>/dev/null || true
@@ -522,6 +490,7 @@ done
 cp "${OUT_DIR}/state-tools/busybox" "${ROOTFS_DIR}/bin/busybox"
 ln -sf /bin/busybox "${ROOTFS_DIR}/bin/sh"
 ln -sf /bin/busybox "${ROOTFS_DIR}/bin/passwd"
+ln -sf /bin/busybox "${ROOTFS_DIR}/bin/tr"
 cp "${OUT_DIR}/state-tools/blkid" "${ROOTFS_DIR}/sbin/blkid"
 mkdir -p "${ROOTFS_DIR}/lib"
 cp "${OUT_DIR}/state-tools/lib/"* "${ROOTFS_DIR}/lib/"
@@ -548,20 +517,16 @@ fi
 if [ "${FAST}" != "1" ] && [ -f "${OUT_DIR}/dinit-install/sbin/dinitctl" ]; then
   cp "${OUT_DIR}/dinit-install/sbin/dinitctl" "${ROOTFS_DIR}/sbin/"
 fi
+if [ "${GRAPHICAL}" = 1 ]; then
+  # After stopping services, dinit execs its own shutdown --system -r to sync and reboot.
+  cp "${OUT_DIR}/dinit-install/sbin/shutdown" "${ROOTFS_DIR}/sbin/shutdown"
+fi
 
 # Desktop-path services (if built via BUILD_SERVICES=1). Network services
 # (dropbear, chrony, dnsmasq, sdhcp) are installed by assemble_rootfs_config.
-if [ "${BUILD_PROFILE}" != "minimal" ]; then
-  if [ -d "${OUT_DIR}/iwd" ]; then
-    cp -R "${OUT_DIR}/iwd/" "${ROOTFS_DIR}/"
-    mkdir -p "${ROOTFS_DIR}/etc/iwd"
-    cp "${BACKEND_DIR}/rootfs-overlay/etc/iwd/main.conf" "${ROOTFS_DIR}/etc/iwd/" 2>/dev/null || true
-  fi
-  if [ -d "${OUT_DIR}/greetd" ]; then
-    cp -R "${OUT_DIR}/greetd/" "${ROOTFS_DIR}/"
-    mkdir -p "${ROOTFS_DIR}/etc/greetd"
-    cp "${BACKEND_DIR}/rootfs-overlay/etc/greetd/config.toml" "${ROOTFS_DIR}/etc/greetd/" 2>/dev/null || true
-  fi
+if [ "${BUILD_SERVICES}" = "1" ] && [ "${GRAPHICAL}" = "1" ]; then
+  # Merge before usrmerge turns /lib and /sbin into links and dinit filters services.
+  cp -R "${OUT_DIR}/cage/." "${ROOTFS_DIR}/"
 fi
 
 # Graphical stack: alpenglowed (glibc) + isolated libs
@@ -588,18 +553,6 @@ if [ "${GRAPHICAL}" = "1" ]; then
   if [ -n "${GREETER_GLIBC_BIN}" ] && [ -f "${GREETER_GLIBC_BIN}" ]; then
     cp "${GREETER_GLIBC_BIN}" "${ROOTFS_DIR}/usr/bin/alpenglow-greeter-bin"
     chmod 755 "${ROOTFS_DIR}/usr/bin/alpenglow-greeter-bin"
-  else
-    ALPENGLOW_AUTOLOGIN=1
-  fi
-
-  mkdir -p "${ROOTFS_DIR}/usr/local/bin" "${ROOTFS_DIR}/etc/alpenglow" "${ROOTFS_DIR}/etc/greetd"
-  cp "${BACKEND_DIR}/scripts/alpenglow-session-start" "${ROOTFS_DIR}/usr/local/bin/"
-  chmod 755 "${ROOTFS_DIR}/usr/local/bin/alpenglow-session-start"
-  cp "${BACKEND_DIR}/rootfs-overlay/etc/alpenglow/greeter-default-user" "${ROOTFS_DIR}/etc/alpenglow/" 2>/dev/null || true
-  cp "${BACKEND_DIR}/rootfs-overlay/etc/greetd/config.toml" "${ROOTFS_DIR}/etc/greetd/" 2>/dev/null || true
-  cp "${BACKEND_DIR}/rootfs-overlay/etc/greetd/config-autologin.toml" "${ROOTFS_DIR}/etc/greetd/" 2>/dev/null || true
-  if [ "${ALPENGLOW_AUTOLOGIN:-0}" = "1" ]; then
-    ln -sf config-autologin.toml "${ROOTFS_DIR}/etc/greetd/config.toml"
   fi
 
   if [ -d "${OUT_DIR}/glibc-libs" ]; then
@@ -623,18 +576,7 @@ export LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
 export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
 export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
-if [ -f /run/alpenglow/alpenglow.img.zst ]; then
-  export ALPENGLOWED_INSTALLER_SOURCE=/run/alpenglow/alpenglow.img.zst
-fi
-if [ -z "${ALPENGLOWED_INSTALLER_TARGET:-}" ]; then
-  for dev in /dev/vda /dev/sda /dev/nvme0n1 /dev/mmcblk0; do
-    [ -b "$dev" ] && { export ALPENGLOWED_INSTALLER_TARGET="$dev"; break; }
-  done
-fi
-if command -v cage >/dev/null 2>&1; then
-  exec cage -- /usr/bin/alpenglowed-bin --role=desktop "$@"
-fi
-exec /usr/bin/alpenglowed-bin --role=desktop "$@"
+exec /usr/bin/alpenglowed-bin "$@"
 ALPWRAP
     cat > "${ROOTFS_DIR}/usr/bin/alpenglow-greeter-run.sh" << 'GWRAP'
 #!/bin/sh
@@ -649,18 +591,7 @@ GWRAP
 #!/bin/sh
 export LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
 export LIBGL_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
-if [ -f /run/alpenglow/alpenglow.img.zst ]; then
-  export ALPENGLOWED_INSTALLER_SOURCE=/run/alpenglow/alpenglow.img.zst
-fi
-if [ -z "${ALPENGLOWED_INSTALLER_TARGET:-}" ]; then
-  for dev in /dev/vda /dev/sda /dev/nvme0n1 /dev/mmcblk0; do
-    [ -b "$dev" ] && { export ALPENGLOWED_INSTALLER_TARGET="$dev"; break; }
-  done
-fi
-if command -v cage >/dev/null 2>&1; then
-  exec cage -- /usr/bin/alpenglowed-bin --role=desktop "$@"
-fi
-exec /usr/bin/alpenglowed-bin --role=desktop "$@"
+exec /usr/bin/alpenglowed-bin "$@"
 ALPWRAP
     cat > "${ROOTFS_DIR}/usr/bin/alpenglow-greeter-run.sh" << 'GWRAP'
 #!/bin/sh
@@ -739,14 +670,6 @@ if [ "${FAST}" != "1" ]; then
     chroot /rootfs /usr/local/bin/oil --version
 fi
 
-if [ "${GRAPHICAL}" = "1" ]; then
-  cat > "${ROOTFS_DIR}/etc/dinit.d/alpenglowed" << 'ALPENGLOW'
-type = process
-command = /usr/bin/alpenglowed-run.sh
-restart = yes
-ALPENGLOW
-fi
-
 # Normalize the generated Toybox shell scripts to the shell shipped as /bin/sh.
 # Syntax checks cannot establish runtime semantics; exercise the POSIX constructs
 # used by the boot scripts separately before checking each script's syntax.
@@ -774,6 +697,7 @@ docker run --rm -i --network none --platform "${DOCKER_PLATFORM}" \
   -v "${ROOTFS_DIR}:/rootfs:ro" alpine:3.21 /rootfs/bin/busybox sh -ec '
   set -u
   /rootfs/bin/busybox --list | grep -qx passwd || { echo "BusyBox passwd is required for console provisioning" >&2; exit 1; }
+  /rootfs/bin/busybox --list | grep -qx tr || { echo "BusyBox tr is required for session startup" >&2; exit 1; }
   f() { local_value=$1; [ "$local_value" = ok ]; }
   value=$(f ok && printf ok)
   [ "$value" = ok ]

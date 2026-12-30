@@ -1,6 +1,7 @@
 pub mod gpt;
 pub mod inuse;
 mod tui;
+pub mod wizard;
 
 use std::ffi::OsString;
 use std::fmt;

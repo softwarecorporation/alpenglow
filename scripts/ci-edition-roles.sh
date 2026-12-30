@@ -142,7 +142,9 @@ assert_not_contains "${tmp}/minimal/etc/dinit.d/boot" 'depends-on = alpenglowed'
 
 run_sku desktop
 assert_contains "${tmp}/desktop/etc/alpenglow/role" '^desktop$'
-assert_contains "${tmp}/desktop/etc/dinit.d/boot" 'depends-on = alpenglowed$'
+assert_contains "${tmp}/desktop/etc/dinit.d/boot" '^depends-on = greetd$'
+assert_not_contains "${tmp}/desktop/etc/dinit.d/boot" '^(depends-on|waits-for) = (desktop|alpenglowed|alpenglowed-lite|alpenglow-session|foot|cage|sold)$'
+assert_contains "${tmp}/desktop/etc/greetd/config.toml" '^\[initial_session\]$'
 
 run_sku internet
 assert_contains "${tmp}/internet/etc/dinit.d/boot" 'depends-on = sold'
