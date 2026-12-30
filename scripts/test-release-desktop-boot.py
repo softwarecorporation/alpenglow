@@ -107,7 +107,10 @@ def observe(proc, work, arch, live):
             if not live and title:
                 raise RuntimeError("installed disk displays the installer")
             # A dinit process can be up well before Cage paints its first frame.
-            if not live and arch == "x86_64" and not re.search(r"search\s+desktop\s+actions", text, re.I):
+            # ARM ships foot unless the build supplies an Alpenglowed binary.
+            launcher = re.search(r"search\s+desktop\s+actions", text, re.I)
+            prompt = arch == "aarch64" and re.search(r"/etc/dinit\.d\s*#", text, re.I)
+            if not live and not (launcher or prompt):
                 ready_since = None
                 time.sleep(3)
                 continue
