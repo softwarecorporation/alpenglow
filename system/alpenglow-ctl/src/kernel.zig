@@ -26,11 +26,17 @@ const DFL_RUN = "/run/alpenglow/runtime-state.env";
 
 const CgPol = struct {
     path: []const u8,
-    cpu_weight: ?u64,
-    io_weight: ?u64,
-    memory_high: ?[]const u8,
-    memory_max: ?[]const u8,
-    pids_max: ?u64,
+    cpu_weight: ?u64 = null,
+    io_weight: ?u64 = null,
+    memory_high: ?[]const u8 = null,
+    memory_max: ?[]const u8 = null,
+    pids_max: ?u64 = null,
+};
+
+const KernelPolicy = struct {
+    profile: []const u8,
+    groups: []const CgPol = &.{},
+    sysctl: std.json.ArrayHashMap([]const u8) = .{},
 };
 
 const InvalidCgroupPath = error{InvalidCgroupPath};
@@ -38,23 +44,13 @@ const InvalidCgroupPath = error{InvalidCgroupPath};
 const KernelFileError = error{ PathTooLong, ValueTooLong };
 
 fn validateCgroupPolicyPath(path: []const u8) InvalidCgroupPath!void {
-    if (std.mem.indexOf(u8, path, "..") != null) return error.InvalidCgroupPath;
     const prefix = "alpenglow/";
     if (!mem.startsWith(u8, path, prefix)) return error.InvalidCgroupPath;
-    const rest = path[prefix.len..];
-    if (rest.len == 0) return error.InvalidCgroupPath;
-    if (std.mem.indexOfScalar(u8, rest, '/')) |_| return error.InvalidCgroupPath;
-    for (rest) |ch| {
-        switch (ch) {
-            'a'...'z', '0'...'9', '.', '_', '-' => {},
-            else => return error.InvalidCgroupPath,
-        }
-    }
+    try validateCgroupAttachGroup(path[prefix.len..]);
 }
 
 fn validateCgroupAttachGroup(group: []const u8) InvalidCgroupPath!void {
-    if (group.len == 0 or std.mem.indexOf(u8, group, "..") != null) return error.InvalidCgroupPath;
-    if (std.mem.indexOfScalar(u8, group, '/')) |_| return error.InvalidCgroupPath;
+    if (group.len == 0 or group.len > 255 or mem.eql(u8, group, ".") or mem.indexOf(u8, group, "..") != null) return error.InvalidCgroupPath;
     for (group) |ch| {
         switch (ch) {
             'a'...'z', '0'...'9', '.', '_', '-' => {},
@@ -112,36 +108,47 @@ const Config = struct {
     pid: u32 = 0,
 };
 
-fn parseArgs(args: []const []const u8) Config {
+fn flagValue(args: []const []const u8, i: *usize) ![]const u8 {
+    i.* += 1;
+    if (i.* >= args.len) return error.MissingArgument;
+    const value = args[i.*];
+    if (value.len == 0 or mem.startsWith(u8, value, "--")) return error.MissingArgument;
+    return value;
+}
+
+fn parseArgs(args: []const []const u8) !Config {
     var cfg = Config{};
+    var saw_command = false;
+    var saw_apply_option = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (mem.eql(u8, arg, "attach")) {
-            cfg.cmd = .attach;
-            while (i + 1 < args.len) {
-                i += 1;
-                const inner = args[i];
-                if (mem.eql(u8, inner, "--group")) {
-                    i += 1;
-                    cfg.group = args[i];
-                } else if (mem.eql(u8, inner, "--pid")) {
-                    i += 1;
-                    cfg.pid = std.fmt.parseInt(u32, args[i], 10) catch 0;
-                } else if (mem.eql(u8, inner, "--dry-run")) {
-                    cfg.dry = true;
-                }
-            }
-        } else if (mem.eql(u8, arg, "--policy")) {
-            i += 1;
-            cfg.policy = args[i];
-        } else if (mem.eql(u8, arg, "--runtime-state")) {
-            i += 1;
-            cfg.runtime_state = args[i];
+        // The multicall entry point dispatches without stripping its subcommand.
+        if (i == 1 and mem.eql(u8, std.fs.path.basename(args[0]), "alpenglow-ctl") and (mem.eql(u8, arg, "kernel") or mem.eql(u8, arg, "kernelctl"))) continue;
+        if (std.meta.stringToEnum(Cmd, arg)) |cmd| {
+            if (saw_command or (cmd == .attach and saw_apply_option)) return error.InvalidArgument;
+            cfg.cmd = cmd;
+            saw_command = true;
         } else if (mem.eql(u8, arg, "--dry-run")) {
             cfg.dry = true;
+        } else if (cfg.cmd == .apply and mem.eql(u8, arg, "--policy")) {
+            saw_apply_option = true;
+            cfg.policy = try flagValue(args, &i);
+        } else if (cfg.cmd == .apply and mem.eql(u8, arg, "--runtime-state")) {
+            saw_apply_option = true;
+            cfg.runtime_state = try flagValue(args, &i);
+        } else if (cfg.cmd == .attach and mem.eql(u8, arg, "--group")) {
+            cfg.group = try flagValue(args, &i);
+        } else if (cfg.cmd == .attach and mem.eql(u8, arg, "--pid")) {
+            const value = try flagValue(args, &i);
+            for (value) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidPid;
+            cfg.pid = std.fmt.parseInt(u32, value, 10) catch return error.InvalidPid;
+            if (cfg.pid == 0 or cfg.pid > std.math.maxInt(i32)) return error.InvalidPid;
+        } else {
+            return error.InvalidArgument;
         }
     }
+    if (cfg.cmd == .attach and (cfg.group.len == 0 or cfg.pid == 0)) return error.MissingArgument;
     return cfg;
 }
 
@@ -149,12 +156,12 @@ fn mainInner() !void {
     const allocator = std.heap.page_allocator;
     const args = try readCmdline(allocator);
 
-    const cfg = parseArgs(args);
+    const cfg = try parseArgs(args);
 
     switch (cfg.cmd) {
         .attach => {
-            if (cfg.group.len == 0 or cfg.pid == 0) return;
             try validateCgroupAttachGroup(cfg.group);
+            if (cfg.dry) return;
             const cg = try std.fmt.allocPrint(allocator, "/sys/fs/cgroup/alpenglow/{s}", .{cfg.group});
             defer allocator.free(cg);
             try makePathRecursive(cg);
@@ -165,59 +172,59 @@ fn mainInner() !void {
         .apply => {
             const raw = try readFileLimited(allocator, cfg.policy, 1024 * 1024);
             defer allocator.free(raw);
-            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+            const parsed = try std.json.parseFromSlice(KernelPolicy, allocator, raw, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
-            const root = parsed.value;
-
-            const profile = root.object.get("profile").?.string;
-            var groups = MyArrayList(CgPol).init(allocator);
-
-            if (root.object.get("groups")) |arr| {
-                for (arr.array.items) |item| {
-                    const o = item.object;
-                    try groups.append(.{
-                        .path = o.get("path").?.string,
-                        .cpu_weight = if (o.get("cpu_weight")) |v| @intCast(v.integer) else null,
-                        .io_weight = if (o.get("io_weight")) |v| @intCast(v.integer) else null,
-                        .memory_high = if (o.get("memory_high")) |v| try allocator.dupe(u8, v.string) else null,
-                        .memory_max = if (o.get("memory_max")) |v| try allocator.dupe(u8, v.string) else null,
-                        .pids_max = if (o.get("pids_max")) |v| @intCast(v.integer) else null,
-                    });
-                }
-            }
-            defer groups.deinit();
-
-            var sysctls = MyArrayList([2][]const u8).init(allocator);
-            defer sysctls.deinit();
-            if (root.object.get("sysctl")) |obj| {
-                var it = obj.object.iterator();
-                while (it.next()) |e| try sysctls.append(.{ e.key_ptr.*, e.value_ptr.*.string });
-            }
-
-            if (!cfg.dry) {
-                // ponytail: modules loaded via kernel cmdline, skip modprobe spawn
-                for (sysctls.items()) |s| {
-                    var p: [256]u8 = undefined;
-                    @memcpy(p[0.."/proc/sys/".len], "/proc/sys/");
-                    var idx: usize = "/proc/sys/".len;
-                    for (s[0]) |ch| {
-                        p[idx] = if (ch == '.') '/' else ch;
-                        idx += 1;
+            const policy = parsed.value;
+            if (policy.profile.len == 0 or mem.indexOfAny(u8, policy.profile, "\x00\r\n") != null or
+                mem.indexOfAny(u8, cfg.policy, "\r\n") != null) return error.InvalidPolicy;
+            for (policy.groups) |group| {
+                try validateCgroupPolicyPath(group.path);
+                for ([_]?[]const u8{ group.memory_high, group.memory_max }) |limit| {
+                    if (limit) |value| {
+                        if (value.len >= 4096) return error.ValueTooLong;
                     }
-                    writeFile(p[0..idx], s[1], false) catch {};
                 }
             }
-            try applyCgroups(allocator, groups.items(), cfg.dry);
-            try writeEnv(cfg.runtime_state, "ALPENGLOW_KERNEL_POLICY_FILE", cfg.policy);
-            try writeEnv(cfg.runtime_state, "ALPENGLOW_KERNEL_POLICY_PROFILE", profile);
+
+            const prefix = "/proc/sys/";
+            var path: [256]u8 = undefined;
+            const sysctls = policy.sysctl.map;
+            for (sysctls.keys()) |name| {
+                if (name.len > path.len - prefix.len) return error.PathTooLong;
+                if (name.len == 0 or name[0] == '.' or name[name.len - 1] == '.' or
+                    mem.indexOf(u8, name, "..") != null or mem.indexOfAny(u8, name, "/\x00") != null) return error.InvalidSysctl;
+            }
+
+            if (cfg.dry) return;
+            // ponytail: modules loaded via kernel cmdline, skip modprobe spawn
+            @memcpy(path[0..prefix.len], prefix);
+            for (sysctls.keys(), sysctls.values()) |name, value| {
+                for (name, prefix.len..) |ch, i| path[i] = if (ch == '.') '/' else ch;
+                writeFile(path[0 .. prefix.len + name.len], value, false) catch {};
+            }
+            try applyCgroups(allocator, policy.groups);
+            try writeEnv(cfg.runtime_state, cfg.policy, policy.profile);
         },
     }
+}
+
+test "parseArgs keeps the no-argument service invocation and multicall dispatch" {
+    const testing = std.testing;
+    const service = try parseArgs(&.{"alpenglow-kernelctl"});
+    try testing.expectEqual(Cmd.apply, service.cmd);
+    try testing.expect(!service.dry);
+    try testing.expectEqualStrings(DFL_POL, service.policy);
+    try testing.expectEqualStrings(DFL_RUN, service.runtime_state);
+
+    const cfg = try parseArgs(&.{ "alpenglow-ctl", "kernelctl", "--dry-run", "attach", "--pid", "1234", "--group", "system" });
+    try testing.expectEqual(Cmd.attach, cfg.cmd);
+    try testing.expect(cfg.dry);
 }
 
 test "parseArgs parses apply arguments correctly" {
     const testing = std.testing;
     const args = &[_][]const u8{ "kernelctl", "--dry-run", "--policy", "/tmp/pol.json", "--runtime-state", "/tmp/run.env" };
-    const cfg = parseArgs(args);
+    const cfg = try parseArgs(args);
     try testing.expectEqual(Cmd.apply, cfg.cmd);
     try testing.expectEqual(true, cfg.dry);
     try testing.expectEqualStrings("/tmp/pol.json", cfg.policy);
@@ -227,18 +234,37 @@ test "parseArgs parses apply arguments correctly" {
 test "parseArgs parses attach arguments correctly" {
     const testing = std.testing;
     const args = &[_][]const u8{ "kernelctl", "attach", "--group", "system", "--pid", "1234", "--dry-run" };
-    const cfg = parseArgs(args);
+    const cfg = try parseArgs(args);
     try testing.expectEqual(Cmd.attach, cfg.cmd);
     try testing.expectEqualStrings("system", cfg.group);
     try testing.expectEqual(@as(u32, 1234), cfg.pid);
     try testing.expectEqual(true, cfg.dry);
 }
 
-fn applyCgroups(alloc: mem.Allocator, groups: []CgPol, dry: bool) !void {
-    if (dry) return;
+test "parseArgs never consumes dry-run as a flag value" {
+    const testing = std.testing;
+    try testing.expectError(error.MissingArgument, parseArgs(&.{ "kernelctl", "--policy", "--dry-run" }));
+    try testing.expectError(error.MissingArgument, parseArgs(&.{ "kernelctl", "--runtime-state", "--dry-run" }));
+    try testing.expectError(error.MissingArgument, parseArgs(&.{ "kernelctl", "attach", "--group", "--dry-run", "--pid", "1" }));
+    try testing.expectError(error.MissingArgument, parseArgs(&.{ "kernelctl", "attach", "--pid", "--dry-run" }));
+}
+
+test "parseArgs rejects incomplete or invalid requests" {
+    const testing = std.testing;
+    try testing.expectError(error.InvalidArgument, parseArgs(&.{ "kernelctl", "--dry-ru" }));
+    try testing.expectError(error.InvalidArgument, parseArgs(&.{ "kernelctl", "apply", "attach", "--group", "system", "--pid", "1" }));
+    try testing.expectError(error.InvalidArgument, parseArgs(&.{ "kernelctl", "--policy", "policy.json", "attach", "--group", "system", "--pid", "1" }));
+    try testing.expectError(error.MissingArgument, parseArgs(&.{ "kernelctl", "--policy", "" }));
+    try testing.expectError(error.MissingArgument, parseArgs(&.{ "kernelctl", "attach", "--group", "system" }));
+    try testing.expectError(error.MissingArgument, parseArgs(&.{ "kernelctl", "attach", "--pid", "1" }));
+    for ([_][]const u8{ "0", "-1", "abc", "1_2", "2147483648", "4294967296" }) |pid| {
+        try testing.expectError(error.InvalidPid, parseArgs(&.{ "kernelctl", "attach", "--group", "system", "--pid", pid }));
+    }
+}
+
+fn applyCgroups(alloc: mem.Allocator, groups: []const CgPol) !void {
     makeDir("/sys/fs/cgroup/alpenglow/") catch {};
     for (groups) |g| {
-        try validateCgroupPolicyPath(g.path);
         const dir = try std.fmt.allocPrint(alloc, "/sys/fs/cgroup/{s}", .{g.path});
         defer alloc.free(dir);
         makeDir(dir) catch {};
@@ -281,11 +307,11 @@ fn writeKernelFile(dir: []const u8, file: []const u8, val: []const u8) KernelFil
     writeFile(combined, data, false) catch {};
 }
 
-fn writeEnv(path: []const u8, key: []const u8, value: []const u8) !void {
+fn writeEnv(path: []const u8, policy: []const u8, profile: []const u8) !void {
     if (std.fs.path.dirname(path)) |parent| try makePathRecursive(parent);
-    const line = try std.fmt.allocPrint(std.heap.page_allocator, "{s}={s}\n", .{ key, value });
-    defer std.heap.page_allocator.free(line);
-    try writeFile(path, line, true);
+    const state = try std.fmt.allocPrint(std.heap.page_allocator, "ALPENGLOW_KERNEL_POLICY_FILE={s}\nALPENGLOW_KERNEL_POLICY_PROFILE={s}\n", .{ policy, profile });
+    defer std.heap.page_allocator.free(state);
+    try writeFile(path, state, true);
 }
 
 /// Zig 0.16 testing.tmpDir lives at cwd/.zig-cache/tmp/{sub_path}.
@@ -300,6 +326,20 @@ fn kernelctlTestTmpAbsPath(alloc: mem.Allocator, tmp: std.testing.TmpDir) ![]con
 
 fn readTmpFile(tmp: std.testing.TmpDir, name: []const u8, buf: []u8) ![]u8 {
     return tmp.dir.readFile(std.testing.io, name, buf);
+}
+
+test "runtime state retains the policy file and profile together" {
+    if (builtin.os.tag != .linux) return;
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try kernelctlTestTmpAbsPath(testing.allocator, tmp);
+    defer testing.allocator.free(dir);
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, "state.env" });
+    defer testing.allocator.free(path);
+    try writeEnv(path, "/etc/policy.json", "desktop");
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("ALPENGLOW_KERNEL_POLICY_FILE=/etc/policy.json\nALPENGLOW_KERNEL_POLICY_PROFILE=desktop\n", try readTmpFile(tmp, "state.env", &buf));
 }
 
 test "validateCgroupPolicyPath accepts policy paths" {
