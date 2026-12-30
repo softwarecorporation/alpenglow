@@ -17,6 +17,7 @@ export async function buildSite(outDir: string = distDir): Promise<string> {
     target: "browser",
     format: "esm",
     minify: true,
+    throw: false,
     naming: "[name].[ext]",
   });
   if (!bundle.success) {

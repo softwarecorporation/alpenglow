@@ -5,26 +5,30 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 describe("buildSite", () => {
-  test("throws AggregateError when shell bundle fails", async () => {
-    const s = spyOn(Bun, "build").mockResolvedValue({
-      success: false,
-      logs: ["mock error"],
-    } as any);
-
+  test("reports both missing imports when bundling the shell fails", async () => {
     const tempDir = await mkdtemp(join(tmpdir(), "buildSite-"));
-    let error: unknown;
+    const entry = join(tempDir, "broken.js");
+    const outDir = join(tempDir, "dist");
+    const build = Bun.build;
+    const s = spyOn(Bun, "build").mockImplementation((config) =>
+      build({ ...config, entrypoints: [entry] }),
+    );
     try {
-      await buildSite(tempDir);
-    } catch (e: unknown) {
-      error = e;
+      await Bun.write(entry, 'import "./first.js";\nimport "./second.js";\n');
+      const result = buildSite(outDir);
+      await expect(result).rejects.toBeInstanceOf(AggregateError);
+      await expect(result).rejects.toMatchObject({
+        message: "shell bundle failed",
+        errors: expect.arrayContaining([
+          expect.objectContaining({ message: expect.stringContaining("first.js") }),
+          expect.objectContaining({ message: expect.stringContaining("second.js") }),
+        ]),
+      });
+      expect(await Bun.file(join(outDir, "index.html")).exists()).toBe(false);
     } finally {
       s.mockRestore();
       await rm(tempDir, { recursive: true, force: true });
     }
-
-    expect(error).toBeInstanceOf(AggregateError);
-    expect((error as AggregateError).message).toBe("shell bundle failed");
-    expect((error as AggregateError).errors).toEqual(["mock error"]);
   });
 
   test("returns outDir on successful build", async () => {
