@@ -73,10 +73,28 @@ fi
 # The x86 desktop disk is packed before the live wizard takes over the seat.
 # Check the final graph: the native assembler skips unavailable optional units.
 arch="${KERNEL_ARCH:-${ALPENGLOW_ARCH:-x86_64}}"
+check_greetd=0
 if [ "${ALPENGLOW_SKU}" = desktop ] && [ "${ALPENGLOW_DESKTOP_FULL:-1}" = 1 ] &&
    [ "${ARTIFACT:-image}" = image ] && { [ "${arch}" = x86_64 ] || [ "${arch}" = amd64 ]; }; then
   units="${ROOTFS}/etc/dinit.d"
-  for exe in /usr/bin/greetd /usr/bin/agreety /usr/bin/cage /usr/bin/seatd /sbin/udevd /sbin/udevadm \
+  for svc in iwd shell-ttyS0; do
+    boot_has "${svc}" || problem "${svc} is not started at boot"
+  done
+  for svc in live-installer desktop alpenglowed alpenglowed-lite alpenglow-session foot cage sold; do
+    case "${SESSION:-alpenglowed}:${svc}" in cage:cage|sold:sold) continue ;; esac
+    boot_has "${svc}" && problem "installed desktop must not start ${svc}"
+  done
+  grep -q '^command = /bin/toybox getty -L -l /usr/local/bin/alpenglow-login 115200 ttyS0 ' "${units}/shell-ttyS0" ||
+    problem 'shell-ttyS0 must use the first-login wrapper'
+  if [ "${SESSION:-alpenglowed}" = alpenglowed ]; then
+    check_greetd=1
+  elif boot_has greetd; then
+    problem "${SESSION} session must not start greetd"
+  fi
+fi
+
+if [ "${check_greetd}" = 1 ]; then
+  for exe in /usr/bin/greetd /usr/bin/cage /usr/bin/seatd /sbin/udevd /sbin/udevadm \
     /usr/bin/dbus-daemon /usr/bin/dbus-uuidgen /usr/libexec/iwd /sbin/unix_chkpwd \
     /usr/local/bin/udev-coldplug /usr/local/bin/alpenglow-login /usr/local/bin/alpenglow-role-publish \
     /usr/local/bin/alpenglow-session-start /usr/local/bin/mount-state.sh \
@@ -92,12 +110,7 @@ if [ "${ALPENGLOW_SKU}" = desktop ] && [ "${ALPENGLOW_DESKTOP_FULL:-1}" = 1 ] &&
     [ -f "${ROOTFS}${file}" ] && [ -s "${ROOTFS}${file}" ] || problem "missing desktop runtime file: ${file}"
   done
 
-  for svc in greetd iwd shell-ttyS0; do
-    boot_has "${svc}" || problem "${svc} is not started at boot"
-  done
-  for svc in live-installer desktop alpenglowed alpenglowed-lite alpenglow-session foot cage sold; do
-    boot_has "${svc}" && problem "installed desktop must not start ${svc}"
-  done
+  boot_has greetd || problem 'greetd is not started at boot'
   for edge in greetd:state-mount greetd:seatd greetd:udev-coldplug greetd:desktop-runtime greetd:alpenglow-role \
     desktop-runtime:state-mount desktop-runtime:mount-filesystems alpenglow-role:mount-filesystems seatd:mount-filesystems \
     udev-coldplug:udevd udevd:mount-filesystems iwd:dbus dbus:mount-filesystems; do
@@ -112,8 +125,6 @@ if [ "${ALPENGLOW_SKU}" = desktop ] && [ "${ALPENGLOW_DESKTOP_FULL:-1}" = 1 ] &&
   grep -Eq '^command = /usr/bin/seatd -g alpenglow( |$)' "${units}/seatd" || problem 'seatd must grant access to alpenglow'
   grep -Fqx 'command = /usr/local/bin/alpenglow-session-start --prepare' "${units}/desktop-runtime" ||
     problem 'desktop-runtime must only prepare the session'
-  grep -q '^command = /bin/toybox getty -L -l /usr/local/bin/alpenglow-login 115200 ttyS0 ' "${units}/shell-ttyS0" ||
-    problem 'shell-ttyS0 must use the first-login wrapper'
 
   for account in root greetd alpenglow messagebus; do
     awk -F: -v name="${account}" '$1 == name { count++; locked = $2 == "!" } END { exit !(count == 1 && locked) }' \
@@ -130,11 +141,11 @@ if [ "${ALPENGLOW_SKU}" = desktop ] && [ "${ALPENGLOW_DESKTOP_FULL:-1}" = 1 ] &&
     NF == 2 { config[section, $1] = $2 }
     END {
       exit !(config["[terminal]", "vt"] == "1" &&
-        config["[default_session]", "user"] == "\"greetd\"" &&
-        config["[default_session]", "command"] == "\"/usr/bin/agreety --cmd /usr/local/bin/alpenglow-session-start\"" &&
+        config["[default_session]", "user"] == "\"alpenglow\"" &&
+        config["[default_session]", "command"] == "\"/usr/local/bin/alpenglow-session-start\"" &&
         config["[initial_session]", "user"] == "\"alpenglow\"" &&
         config["[initial_session]", "command"] == "\"/usr/local/bin/alpenglow-session-start\"")
-    }' "${ROOTFS}/etc/greetd/config.toml" || problem '/etc/greetd/config.toml must start alpenglow on VT1 with an unprivileged agreety fallback'
+    }' "${ROOTFS}/etc/greetd/config.toml" || problem '/etc/greetd/config.toml must start and restart the alpenglow session on VT1'
 fi
 
 if [ -n "${problems}" ]; then

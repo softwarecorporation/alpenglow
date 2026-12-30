@@ -100,6 +100,17 @@ done
 grep -qx 'depends-on = state-mount' "${tmp}/release-potato/rootfs/etc/dinit.d/boot" ||
   fail "potato release: persistent state must remain required"
 
+(
+  export ALPENGLOW_SESSION=none ALPENGLOW_REQUIRE_STATE=1
+  out="${tmp}/desktop-none"
+  payloads "${out}" desktop
+  compose desktop "${out}"
+  check desktop "${out}" >/dev/null || fail 'desktop: disabled session rejected'
+  printf 'waits-for = live-installer\n' >> "${out}/rootfs/etc/dinit.d/boot"
+  if check desktop "${out}" 2>"${tmp}/err"; then fail 'desktop: disabled session accepted live installer'; fi
+  grep -Fq 'live-installer' "${tmp}/err" || fail 'desktop: wrong error for disabled session'
+)
+
 for edition in potato internet; do
   boot="${tmp}/release-${edition}/rootfs/etc/dinit.d/boot"
   grep -qx 'waits-for = alpenglow-zram' "${boot}" || fail "${edition}: missing zram service"
@@ -134,7 +145,7 @@ reject_desktop() {
   if check desktop "${tmp}/release-desktop" 2>"${tmp}/err"; then fail "desktop accepted broken ${1}"; fi
   grep -Fq "$1" "${tmp}/err" || fail "desktop: wrong error for ${1}"
 }
-for file in usr/bin/cage usr/bin/seatd usr/bin/greetd usr/bin/agreety usr/bin/alpenglowed-run.sh usr/bin/alpenglowed-bin \
+for file in usr/bin/cage usr/bin/seatd usr/bin/greetd usr/bin/alpenglowed-run.sh usr/bin/alpenglowed-bin \
   sbin/udevd sbin/udevadm usr/bin/dbus-daemon usr/libexec/iwd etc/pam.d/greetd usr/lib/security/pam_rundir.so; do
   mv "${desktop}/${file}" "${tmp}/removed"
   reject_desktop "/${file}"
@@ -165,6 +176,9 @@ config="${desktop}/etc/greetd/config.toml"
 sed 's/user = "alpenglow"/user = "root"/' "${config}" > "${tmp}/bad-config"
 mv "${config}" "${tmp}/config"
 mv "${tmp}/bad-config" "${config}"
+reject_desktop 'greetd/config.toml'
+sed '/^\[default_session\]/,$s|^command = .*|command = "/usr/bin/agreety --cmd /usr/local/bin/alpenglow-session-start"|' \
+  "${desktop}/etc/greetd/config-autologin.toml" > "${config}"
 reject_desktop 'greetd/config.toml'
 mv "${tmp}/config" "${config}"
 check desktop "${tmp}/release-desktop" >/dev/null || fail 'desktop: restored release rootfs rejected'

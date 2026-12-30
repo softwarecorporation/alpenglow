@@ -10,6 +10,7 @@ command = "/usr/local/bin/alpenglow-session-start"
 user = "alpenglow"
 
 # greetd requires a fallback after the initial session ends.
+# The desktop account has no password, so keep the same unprivileged autologin.
 [default_session]
-command = "/usr/bin/agreety --cmd /usr/local/bin/alpenglow-session-start"
-user = "greetd"
+command = "/usr/local/bin/alpenglow-session-start"
+user = "alpenglow"
