@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/image-validation.yml
+      - scripts/bench-kernel.*
       - scripts/boot-native.sh
       - scripts/build-release.sh
       - scripts/lib/assemble-rootfs.sh
@@ -128,6 +129,15 @@ jobs:
           sha256sum -c evidence/image.sha256
           sha256sum -c evidence/compressed-image.sha256
           git diff --exit-code
+      - name: Compare idle timers, wake latency and four parallel workers
+        run: |
+          set -euo pipefail
+          bench=(python3 scripts/bench-kernel.py build/release/vmlinuz build/release/initramfs.cpio.lz4)
+          if [ -c /dev/kvm ] && [ "$(stat -c %G /dev/kvm)" = kvm ]; then
+            sudo -n -u "$USER" -g kvm env PATH="$PATH" "${bench[@]}" --accel kvm
+          else
+            "${bench[@]}" --accel tcg
+          fi | tee evidence/kernel-timings.log
       - name: Retain exact generated disk and evidence
         if: always()
         uses: actions/upload-artifact@v4

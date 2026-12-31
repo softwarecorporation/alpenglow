@@ -68,6 +68,18 @@ class Console:
             self.buffer = (self.buffer + data)[-262144:]
         raise RuntimeError("timeout during " + stage)
 
+    def first_login(self):
+        password = "Ag!" + secrets.token_urlsafe(24)
+        self.send("root")
+        self.expect(rb"new password:", "first-login password provisioning")
+        self.send(password)
+        self.expect(rb"retype password:", "password confirmation")
+        self.send(password)
+        self.expect(rb"password:", "password authentication")
+        self.send(password)
+        self.expect(rb"(?:^|\n)[^\r\n]*[#$] $", "authenticated root shell")
+        return password
+
     def command(self, command, stage, timeout=90):
         token = secrets.token_hex(16)
         # Split the response token so terminal command echo cannot satisfy it.
@@ -209,8 +221,6 @@ def validate(image, work):
         run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", str(disk), str(overlay))
         pcap = work / (name + ".pcap")
         capture = server = None
-        password = "Ag!" + secrets.token_urlsafe(24)
-        wrong_password = "Wrong!" + secrets.token_urlsafe(24)
         marker = secrets.token_hex(16)
         paths = ["/state/.acceptance-marker", "/home/.acceptance-marker", "/opt/oil/.acceptance-marker"]
         serial = work / (name + ".sock")
@@ -246,32 +256,26 @@ def validate(image, work):
                 try:
                     console = Console(proc, serial)
                     console.expect(rb"login:", "getty login prompt")
-                    console.send("root")
                     if boot == 0:
-                        console.expect(rb"new password:", "first-login password provisioning")
+                        wrong_password = console.first_login()
+                        console.send("/bin/busybox passwd -a sha512 root")
+                        console.expect(rb"new password:", "root password change")
+                        password = "Ag!" + secrets.token_urlsafe(24)
                         console.send(password)
-                        console.expect(rb"retype password:", "password confirmation")
+                        console.expect(rb"retype password:", "changed-password confirmation")
                         console.send(password)
-                    console.expect(rb"password:", "password authentication",
-                                   reject=rb"first login on this machine" if boot else None)
-                    if boot == 1:
+                        console.expect(rb"(?:^|\n)[^\r\n]*[#$] $", "password change completed")
+                    else:
+                        console.send("root")
+                        console.expect(rb"password:", "password authentication", reject=rb"first login on this machine")
                         console.send(wrong_password)
                         console.expect(rb"login incorrect", "wrong-password rejection",
                                        reject=rb"(?:^|\n)[^\r\n]*[#$] $")
                         console.expect(rb"login:", "login retry")
                         console.send("root")
                         console.expect(rb"password:", "persisted-password authentication")
-                    console.send(password)
-                    console.expect(rb"(?:^|\n)[^\r\n]*[#$] $", "authenticated root shell")
-                    if boot == 0:
-                        console.send("/bin/busybox passwd -a sha512 root")
-                        console.expect(rb"new password:", "root password change")
-                        wrong_password = password
-                        password = "Ag!" + secrets.token_urlsafe(24)
                         console.send(password)
-                        console.expect(rb"retype password:", "changed-password confirmation")
-                        console.send(password)
-                        console.expect(rb"(?:^|\n)[^\r\n]*[#$] $", "password change completed")
+                        console.expect(rb"(?:^|\n)[^\r\n]*[#$] $", "authenticated root shell")
                     console.command(
                         "/bin/busybox awk '$2 == \"/state\" && $3 == \"bcachefs\" && "
                         "$4 ~ /(^|,)rw(,|$)/ {ok=1} END {exit !ok}' /proc/mounts && "
