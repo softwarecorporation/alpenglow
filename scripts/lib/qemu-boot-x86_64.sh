@@ -85,21 +85,18 @@ qemu_boot_x86_64() {
     else
       QEMU_OPTS="${QEMU_OPTS} -vga std"
     fi
-    QEMU_OPTS="${QEMU_OPTS} -chardev stdio,id=char0,mux=on,signal=off -serial chardev:char0 -mon chardev=char0 -boot order=n -device e1000,romfile=,netdev=net0 -netdev user,id=net0"
+    QEMU_OPTS="${QEMU_OPTS} -chardev stdio,id=char0,mux=on,signal=off -serial chardev:char0 -mon chardev=char0"
     KERNEL_CMDLINE="console=ttyS0 console=tty0 init=/init"
   else
     QEMU_OPTS="-machine ${QEMU_MACHINE},accel=${ACCEL} -m ${MEMORY_MB} -smp 2 -nographic -no-reboot"
-    if [ -z "${QEMU_CPU}" ] && [ "${ACCEL}" = "kvm" ]; then
-      QEMU_OPTS="${QEMU_OPTS} -cpu host"
-    elif [ -n "${QEMU_CPU}" ]; then
-      QEMU_OPTS="${QEMU_OPTS} -cpu ${QEMU_CPU}"
-    fi
-    QEMU_OPTS="${QEMU_OPTS} -boot order=n -device e1000,romfile=,netdev=net0 -netdev user,id=net0"
     KERNEL_CMDLINE="quiet console=ttyS0 init=/init"
   fi
 
   # These VMs have no state disk, even when booting a release archive.
-  set -- -kernel "${KERNEL_IMAGE}" -append "${KERNEL_CMDLINE} alpenglow.live=1"
+  set -- -kernel "${KERNEL_IMAGE}" -append "${KERNEL_CMDLINE} alpenglow.live=1" \
+    -boot order=n -device virtio-net-pci,romfile=,netdev=net0 -netdev user,id=net0
+  if [ "${ACCEL}" = kvm ]; then QEMU_CPU="${QEMU_CPU:-host}"; fi
+  if [ -n "${QEMU_CPU}" ]; then set -- "$@" -cpu "${QEMU_CPU}"; fi
   if [ "${KERNEL_IMAGE}" != "${OUT_DIR}/vmlinuz" ] || ! qemu_initramfs_embedded "${OUT_DIR}" "${INITRAMFS}"; then
     set -- "$@" -initrd "${INITRAMFS}"
   fi

@@ -40,7 +40,7 @@ TOTAL_MS="$(python3 "${ROOT_DIR}/scripts/lib/time-qemu-login.py" "$OUTFILE" qemu
   -nographic \
   -no-reboot \
   -boot order=n \
-  -device e1000,romfile=,netdev=net0 -netdev user,id=net0 \
+  -device virtio-net-pci,romfile=,netdev=net0 -netdev user,id=net0 \
   -kernel "${KERNEL}" \
   -append "quiet console=ttyS0,115200 alpenglow.live=1 init=/init")"
 

@@ -78,6 +78,7 @@ expect_ok bench-boot.sh success tcg
 grep -Fqx "${TMP_DIR}/build/native/initramfs.cpio.gz" "${TMP_DIR}/args" || fail 'new kernel lost its current initramfs'
 grep -qx 'q35,sata=off,accel=tcg' "${TMP_DIR}/args" || fail 'diskless boot probed empty SATA ports'
 grep -Fq 'alpenglow.live=1' "${TMP_DIR}/args" || fail 'diskless benchmark requires state'
+grep -q '^virtio-net-pci,' "${TMP_DIR}/args" || fail 'benchmark NIC lacks a built-in driver'
 touch "${TMP_DIR}/build/native/initramfs.cpio.lz4" "${TMP_DIR}/build/native/vmlinuz" "${TMP_DIR}/build/native/.kernel-fast.ok"
 (FAST=1 MACHINE=q35 expect_ok bench-boot.sh success tcg)
 grep -qx 'q35,accel=tcg' "${TMP_DIR}/args" || fail 'Fast changed the requested machine or accelerator'
@@ -93,7 +94,9 @@ grep -qx 'q35,sata=off,accel=tcg' "${TMP_DIR}/args" || fail 'launcher probed emp
 grep -Fq 'alpenglow.live=1' "${TMP_DIR}/args" || fail 'diskless launcher requires state'
 if grep -qx -- '-initrd' "${TMP_DIR}/args"; then fail 'launcher loaded Fast twice'; fi
 rm "${TMP_DIR}/build/native/.kernel-fast.ok" "${TMP_DIR}/build/native/initramfs.cpio.gz"
-standalone
+QEMU_ACCEL=kvm standalone
+grep -qx 'host' "${TMP_DIR}/args" || fail 'standalone KVM boot hid host CPU features'
+grep -q '^virtio-net-pci,' "${TMP_DIR}/args" || fail 'launcher NIC lacks a built-in driver'
 grep -Fqx "${TMP_DIR}/build/native/initramfs.cpio.lz4" "${TMP_DIR}/args" || fail 'launcher missed LZ4'
 
 expect_ok bench-boot-aarch64.sh success hvf

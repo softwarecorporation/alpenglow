@@ -57,7 +57,10 @@ command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "missing qemu-system-x86
 [ -f "${KERNEL}" ] || { echo "missing kernel: ${KERNEL}"; exit 1; }
 [ -f "${INITRAMFS}" ] || { echo "missing initramfs: ${INITRAMFS}"; exit 1; }
 
-set -- qemu-system-x86_64 -machine "q35,sata=off,accel=${ACCEL}" -m "${MEMORY_MB}" -smp 2 -no-reboot
+set -- qemu-system-x86_64 -machine "q35,sata=off,accel=${ACCEL}" -m "${MEMORY_MB}" -smp 2 -no-reboot \
+  -device virtio-net-pci,romfile=,netdev=net0 -netdev user,id=net0
+if [ "${ACCEL}" = kvm ]; then QEMU_CPU="${QEMU_CPU:-host}"; fi
+if [ -n "${QEMU_CPU:-}" ]; then set -- "$@" -cpu "${QEMU_CPU}"; fi
 
 if [ "${HEADLESS}" = "1" ]; then
   set -- "$@" -nographic
