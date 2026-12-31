@@ -43,9 +43,11 @@ def measure(args, work, flags, machine):
                             "&& break; sleep 1; done; test -S /run/user/770/wayland-0", "Wayland")
         console.send("dmesg | grep -E 'smp: |Run /init|Unpacking initramfs|Freeing initrd|ata[0-9]+: SATA'; "
                      "cat /sys/devices/system/clocksource/clocksource0/available_clocksource; "
+                     "grep '^MemAvailable:' /proc/meminfo; "
                      "/kernel-probe && echo PROBE-OK || echo PROBE-FAILED")
         result = console.expect(rb"\nPROBE-OK\r?\n", "kernel probe", reject=rb"\nPROBE-FAILED")
         record = json.loads(re.search(rb"kernel-bench (\{[^\r\n]+\})", result).group(1))
+        record["available_kb"] = int(re.search(rb"MemAvailable:\s+(\d+) kB", result).group(1))
         if record["cpus"] != (2 if "maxcpus=2" in flags else 4):
             raise RuntimeError("guest CPU count does not match the requested control")
         expect_clock = args.accel == "kvm" and flags not in ("nopv", "no-kvmclock")
@@ -64,6 +66,14 @@ def measure(args, work, flags, machine):
         record["secondary_cpus_ms"] = round(stamp(b"smp: Brought up") - stamp(b"smp: Bringing up"), 2)
         record["initrd_ms"] = round(stamp(b"Freeing initrd") - stamp(b"Unpacking initramfs"), 2)
         record["init_ms"] = round(stamp(b"Run /init"), 2)
+        if args.graphics:
+            # /proc reports process start in x86 USER_HZ (100 Hz), not the
+            # kernel's scheduling frequency. This is not first-frame latency.
+            console.send("/bin/busybox awk '$2 ~ /^\\((udevd|greetd|cage|foot|alpenglowed)\\)$/ "
+                         "{ print $2, $22 }' /proc/[0-9]*/stat; echo STARTS-END")
+            starts = console.expect(rb"\nSTARTS-END\r?\n", "desktop process times")
+            for process, ticks in re.findall(rb"^\(([a-z]+)\) (\d+)\r?$", starts, re.M):
+                record.setdefault(process.decode() + "_start_ms", int(ticks) * 10)
         return {"login_ms": login_ms, **record}
     finally:
         if console:
@@ -106,7 +116,7 @@ def main():
 
     for (flags, machine), samples in results.items():
         print(machine, flags or "default", "median [min, max]")
-        for metric in samples[0]:
+        for metric in sorted(set.intersection(*(set(s) for s in samples))):
             values = [s[metric] for s in samples]
             print(f"  {metric}: {statistics.median(values)} [{min(values)}, {max(values)}]")
 

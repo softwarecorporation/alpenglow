@@ -4,10 +4,13 @@ on:
   pull_request:
     paths:
       - .github/workflows/image-validation.yml
+      - scripts/bench-boot.sh
       - scripts/bench-kernel.*
       - scripts/boot-native.sh
       - scripts/build-release.sh
       - scripts/lib/assemble-rootfs.sh
+      - scripts/lib/qemu-boot-x86_64.sh
+      - scripts/lib/time-qemu-login.py
       - scripts/release-mkfs-bcachefs.sh
       - scripts/test-release-image-acceptance.py
       - system/backends/appliance/kernel/**
@@ -130,10 +133,11 @@ jobs:
           sha256sum -c evidence/image.sha256
           sha256sum -c evidence/compressed-image.sha256
           git diff --exit-code
-      - name: Compare idle timers, wake latency and four parallel workers
+      - name: Boot diskless and compare kernel startup and runtime workloads
         if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
         run: |
           set -euo pipefail
+          sh scripts/bench-boot.sh | tee evidence/diskless-boot.log
           bench=(python3 scripts/bench-kernel.py build/release/vmlinuz build/release/initramfs.cpio.lz4)
           if [ -c /dev/kvm ] && [ "$(stat -c %G /dev/kvm)" = kvm ]; then
             sudo -n runuser -u "$USER" -g kvm -- env PATH="$PATH" "${bench[@]}" --accel kvm
