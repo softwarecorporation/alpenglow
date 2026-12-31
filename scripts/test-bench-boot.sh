@@ -5,9 +5,10 @@ set -eu
 ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT INT TERM
-mkdir -p "${TMP_DIR}/scripts" "${TMP_DIR}/bin" \
+mkdir -p "${TMP_DIR}/scripts/lib" "${TMP_DIR}/bin" \
   "${TMP_DIR}/build/native" "${TMP_DIR}/build/cross/aarch64"
 cp "${ROOT_DIR}/scripts/bench-boot.sh" "${ROOT_DIR}/scripts/bench-boot-aarch64.sh" "${TMP_DIR}/scripts/"
+cp "${ROOT_DIR}/scripts/lib/time-qemu-login.py" "${TMP_DIR}/scripts/lib/"
 : > "${TMP_DIR}/build/native/vmlinuz"
 : > "${TMP_DIR}/build/native/initramfs.cpio.gz"
 : > "${TMP_DIR}/build/cross/aarch64/vmlinuz"
@@ -18,6 +19,7 @@ cat > "${TMP_DIR}/bin/fake-qemu" <<'EOF'
 printf '%s\n' "$@" > "${FAKE_QEMU_ARGS}"
 case "${FAKE_QEMU_MODE}" in
   success) printf 'Alpenglow boot\nlogin:\n'; exec sleep 10 ;;
+  split-login) printf 'Alpenglow boot\nlo'; sleep 0.02; printf 'gin: '; exec sleep 10 ;;
   login-exit) printf 'login:\n'; exit 0 ;;
   timeout) printf 'Alpenglow boot\n'; exec sleep 10 ;;
   no-marker) printf 'Alpenglow boot\n'; exit 0 ;;
@@ -61,12 +63,22 @@ expect_fail() {
 
 for script in bench-boot.sh bench-boot-aarch64.sh; do
   expect_ok "${script}" success tcg
+  expect_ok "${script}" split-login tcg
   expect_ok "${script}" login-exit tcg
   expect_fail "${script}" timeout tcg 'timed out waiting for login marker'
   expect_fail "${script}" no-marker tcg 'login marker not found'
   expect_fail "${script}" error tcg 'QEMU exited with an error'
   expect_fail "${script}" login-error tcg 'QEMU exited with an error'
 done
+
+# A different edition can replace vmlinuz without removing the previous stamp.
+touch -t 200101010000 "${TMP_DIR}/build/native/.kernel-fast.ok" "${TMP_DIR}/build/native/initramfs.cpio.lz4"
+expect_ok bench-boot.sh success tcg
+grep -Fqx "${TMP_DIR}/build/native/initramfs.cpio.gz" "${TMP_DIR}/args" || fail 'new kernel lost its current initramfs'
+touch "${TMP_DIR}/build/native/initramfs.cpio.lz4" "${TMP_DIR}/build/native/vmlinuz" "${TMP_DIR}/build/native/.kernel-fast.ok"
+FAST=1 expect_ok bench-boot.sh success tcg
+grep -qx 'q35,accel=tcg' "${TMP_DIR}/args" || fail 'Fast changed the requested accelerator'
+if grep -qx -- '-initrd' "${TMP_DIR}/args"; then fail 'Fast loaded the embedded initramfs twice'; fi
 
 expect_ok bench-boot-aarch64.sh success hvf
 grep -qx 'virt,accel=hvf' "${TMP_DIR}/args" || fail 'aarch64 HVF was not passed to QEMU'
