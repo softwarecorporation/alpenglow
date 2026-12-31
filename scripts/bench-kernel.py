@@ -27,16 +27,23 @@ def host_ticks(pid):
 def measure(args, work, mode, machine):
     reference = mode == "reference"
     flags = "" if reference else mode
-    kernel = args.reference[0] if reference else args.kernel
+    disk = mode in ("candidate-disk", "reference-disk")
     serial = work / "serial.sock"
     serial.unlink(missing_ok=True)
     command = ["qemu-system-x86_64", "-machine", machine, "-accel", args.accel,
                "-cpu", "host" if args.accel == "kvm" else "max", "-smp", "4",
                "-m", "4096" if args.graphics else "1024", "-nic", "none", "-no-reboot",
                "-nodefaults", "-display", "none", "-monitor", "none",
-               "-serial", "unix:serial.sock,server=on,wait=off",
-               "-kernel", str(kernel.resolve()), "-initrd", "reference.cpio" if reference else "bench.cpio",
-               "-append", "console=ttyS0,115200 alpenglow.live=1 init=/init quiet printk.time=1 " + flags]
+               "-serial", "unix:serial.sock,server=on,wait=off"]
+    if disk:
+        # Boot through SeaBIOS and Limine. Each trial gets a fresh overlay.
+        command += ["-drive", f"file={mode},format=raw,if=virtio,snapshot=on"]
+        if not args.graphics:
+            command += ["-device", "VGA"]
+    else:
+        kernel = args.reference[0] if reference else args.kernel
+        command += ["-kernel", str(kernel.resolve()), "-initrd", "reference.cpio" if reference else "bench.cpio",
+                    "-append", "console=ttyS0,115200 alpenglow.live=1 init=/init quiet printk.time=1 " + flags]
     if args.graphics:
         command += ["-device", "virtio-gpu-pci", "-device", "virtio-keyboard-pci"]
     start = time.monotonic()
@@ -47,6 +54,9 @@ def measure(args, work, mode, machine):
         console.expect(b"login:", "boot", reject=b"Kernel panic")
         login_ms = round((time.monotonic() - start) * 1000, 2)
         console.first_login()
+        if disk:
+            console.command("grep -q ' /state bcachefs rw' /proc/mounts", "persistent disk boot")
+            return {"login_ms": login_ms}
         if "initcall_debug" in flags.split():
             # Keep tracing out of timed boots. Select kernel events in the guest
             # so a large log cannot truncate the serial buffer or expose a login.
@@ -68,7 +78,7 @@ def measure(args, work, mode, machine):
             counters = ("/bin/busybox awk '/^[0-9]+$/ {sum += $1} END {print \"POLL\", sum+0}' "
                         "cpu*/cpuidle/state0/")
             console.send(counters + "usage; " + counters + "time")
-        console.send("dmesg | grep -E 'smp: |Run /init|Unpacking initramfs|Freeing initrd|ata[0-9]+: SATA'; "
+        console.send("dmesg | grep -E 'smp: |Run /init|Unpacking initramfs|Freeing initrd|ata[0-9]+: SATA|Dynamic Preempt:'; "
                      "clock=/sys/devices/system/clocksource/clocksource0; "
                      "cat $clock/available_clocksource; echo ACTIVE $(cat $clock/current_clocksource); "
                      "grep '^MemAvailable:' /proc/meminfo; "
@@ -107,6 +117,10 @@ def measure(args, work, mode, machine):
             raise RuntimeError("unexpected KVM clock availability for " + (flags or "default"))
         if (b"ata1: SATA" in result) != (machine == "q35"):
             raise RuntimeError("unexpected SATA controller for " + machine)
+        if not reference:
+            policy = b"full" if "preempt=full" in flags.split() else b"lazy"
+            if b"Dynamic Preempt: " + policy not in result:
+                raise RuntimeError("unexpected preemption policy for " + (flags or "default"))
 
         # These are guest intervals. Initramfs decompression and driver startup overlap.
         def stamp(marker):
@@ -139,6 +153,8 @@ def main():
     parser.add_argument("initrd", type=Path)
     parser.add_argument("--reference", nargs=2, type=Path, metavar=("KERNEL", "INITRD"),
                         help="also boot a previous release with its own defaults")
+    parser.add_argument("--disks", nargs=2, type=Path, metavar=("CANDIDATE", "REFERENCE"),
+                        help="also time two fresh raw disks with a bcachefs state partition")
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="tcg")
     parser.add_argument("--graphics", action="store_true", help="boot the Wayland session")
     args = parser.parse_args()
@@ -152,12 +168,17 @@ def main():
     # Only the diskless VM can omit the controller. ISO boots still need it.
     modes = [(flags, "q35") for flags in controls] + [("", "q35,sata=off")]
     if args.accel == "kvm":
-        modes.append(("cpuidle_haltpoll.force=1", "q35,sata=off"))
+        modes.extend([("cpuidle_haltpoll.force=1", "q35,sata=off"), ("preempt=full", "q35,sata=off")])
+    if args.disks:
+        modes.extend([("candidate-disk", "q35"), ("reference-disk", "q35")])
     results = {mode: [] for mode in modes}
     print(subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0], args.accel)
     print("Host CPUs:", os.cpu_count(), "load average:", os.getloadavg())
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         work = Path(tmp)
+        if args.disks:
+            (work / "candidate-disk").symlink_to(args.disks[0].resolve(strict=True))
+            (work / "reference-disk").symlink_to(args.disks[1].resolve(strict=True))
         subprocess.run(["zig", "cc", "-target", "x86_64-linux-musl", "-O2", "-static", "-s",
                         str(scripts / "bench-kernel.c"), "-o", "kernel-probe"], cwd=work, check=True)
         # Prefix a separate, padded newc archive. Neither shipping file is modified.
