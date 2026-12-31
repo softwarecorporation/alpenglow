@@ -214,7 +214,7 @@ def validate(image, work):
         marker = secrets.token_hex(16)
         paths = ["/state/.acceptance-marker", "/home/.acceptance-marker", "/opt/oil/.acceptance-marker"]
         serial = work / (name + ".sock")
-        args = ["qemu-system-x86_64", "-machine", "q35", "-m", "768", "-smp", "2",
+        args = ["qemu-system-x86_64", "-machine", "q35", "-m", "768", "-smp", "4",
                 "-display", "none", "-monitor", "none", "-no-reboot",
                 "-serial", "unix:" + str(serial) + ",server=on,wait=off",
                 "-drive", "file=" + str(overlay) + ",format=qcow2,if=virtio",
@@ -281,6 +281,20 @@ def validate(image, work):
                         name + " writable state and saved root password")
                     print(name + ": PASS authenticated console, writable bcachefs and private saved password "
                           + ("(initial boot)" if boot == 0 else "(after reboot)"), flush=True)
+                    console.command(
+                        "grep -qx 0-3 /sys/devices/system/cpu/online && "
+                        "grep -qx bbr /proc/sys/net/ipv4/tcp_congestion_control && "
+                        "grep -qx fq /proc/sys/net/core/default_qdisc && "
+                        "test -d /run/user/0 && /bin/busybox awk '$2 == \"/proc\" {p++} "
+                        "$2 == \"/run\" {r++; secure=($4 ~ /(^|,)noexec(,|$)/)} "
+                        "END {exit !(p==1 && r==1 && secure)}' /proc/mounts",
+                        name + " CPU, TCP and init mounts")
+                    console.command(
+                        "i=0; until grep -q '^/dev/zram0[[:space:]]' /proc/swaps; do "
+                        "i=$((i+1)); [ \"$i\" -lt 10 ] || break; sleep 1; done; "
+                        "grep -q '^/dev/zram0[[:space:]]' /proc/swaps",
+                        name + " active compressed swap")
+                    print(name + ": PASS four CPUs, BBR/fq, single init mounts and active zram", flush=True)
                     console.command(
                         "i=0; until /bin/busybox ifconfig eth0 | grep -q '192.0.2.20'; do "
                         "i=$((i+1)); [ \"$i\" -lt 30 ] || break; sleep 1; done; "
