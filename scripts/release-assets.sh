@@ -161,13 +161,13 @@ EOF
     cp "${LIMINE_DIR}/limine-bios-cd.bin" "${ISO_ROOT}/boot/limine/"
     cp "${LIMINE_DIR}/limine-uefi-cd.bin" "${ISO_ROOT}/boot/limine/"
     cat > "${ISO_ROOT}/boot/limine/limine.conf" <<EOF
-timeout: 5
+timeout: 1
 verbose: no
 
 /Alpenglow live
   protocol: linux
   path: boot():/boot/vmlinuz
-  cmdline: console=tty0 console=ttyS0 init=/init alpenglow.live=1
+  cmdline: console=tty0 console=ttyS0,115200 loglevel=5 init=/init alpenglow.live=1
   module_path: boot():/boot/initramfs.cpio.gz
 EOF
     xorriso -as mkisofs -o "${ISO}" -V ALPENGLOW -r -J \

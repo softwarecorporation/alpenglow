@@ -182,18 +182,21 @@ sudo cp "${INITRAMFS}" "${MNT_ROOT}/boot/${INITRAMFS_BASENAME}"
 # ── 6. Install Limine ─────────────────────────────────────────────
 echo "→ Installing Limine bootloader..."
 sudo mkdir -p "${MNT_ROOT}/boot/limine"
-cat > /tmp/limine.conf << LIMINE
+cat > "${OUT_DIR}/limine.conf" << LIMINE
 # Alpenglow Limine configuration
-timeout: 5
+timeout: 1
 verbose: no
 
 /Alpenglow
   protocol: linux
   path: boot():/boot/vmlinuz
-  cmdline: console=tty0 console=ttyS0 init=/init alpenglow.state=LABEL=alpenglow-state
-  module_path: boot():/boot/${INITRAMFS_BASENAME}
+  cmdline: console=tty0 console=ttyS0,115200 loglevel=5 init=/init alpenglow.state=LABEL=alpenglow-state
 LIMINE
-sudo cp /tmp/limine.conf "${MNT_ROOT}/boot/limine/limine.conf"
+# Fast embeds this exact archive. The live ISO still needs its separate installer.
+if [ "${FAST}" != 1 ]; then
+  printf '  module_path: boot():/boot/%s\n' "${INITRAMFS_BASENAME}" >> "${OUT_DIR}/limine.conf"
+fi
+sudo cp "${OUT_DIR}/limine.conf" "${MNT_ROOT}/boot/limine/limine.conf"
 sudo cp "${LIMINE_DIR}/limine-bios.sys" "${MNT_ROOT}/boot/limine/limine-bios.sys"
 if [ "${ALPENGLOW_ARCH}" = "x86_64" ]; then
   sudo mkdir -p "${MNT_ROOT}/EFI/BOOT"
