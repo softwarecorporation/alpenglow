@@ -1,5 +1,5 @@
 # Network — lightweight DHCP (sdhcp). Backgrounded so an unplugged machine
 # still boots; sdhcp keeps retrying and renews the lease once bound.
 type = scripted
-command = /bin/sh -ec "/bin/toybox ifconfig lo 127.0.0.1 up; if [ -d /sys/class/net/eth0 ]; then /bin/toybox ifconfig eth0 up; /usr/sbin/sdhcp eth0 & fi"
+command = /bin/sh -ec "/bin/toybox ifconfig lo 127.0.0.1 up; if [ -d /sys/class/net/eth0 ]; then /bin/toybox ifconfig eth0 up; /bin/busybox sh /usr/local/bin/start-sdhcp.sh eth0 & fi"
 restart = no

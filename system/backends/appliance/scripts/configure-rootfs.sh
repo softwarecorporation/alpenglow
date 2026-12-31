@@ -319,6 +319,7 @@ chmod 755 \
   "${ROOTFS}/usr/local/bin/alpenglow-role-publish"
 cp "${SCRIPT_DIR}/mount-state.sh" "${ROOTFS}/usr/local/bin/"
 cp "${SCRIPT_DIR}/mount-state-paths.sh" "${ROOTFS}/usr/local/bin/"
+cp "${SCRIPT_DIR}/start-sdhcp.sh" "${ROOTFS}/usr/local/bin/"
 cp "${FILESYSTEM_MANIFEST_DIR}/rootfs-layout.json" "${ROOTFS}/etc/alpenglow/filesystems/"
 cp "${FILESYSTEM_MANIFEST_DIR}/state-mounts.json" "${ROOTFS}/etc/alpenglow/filesystems/"
 cp "${BACKEND_DIR}/backend.json" "${ROOTFS}/etc/alpenglow/backend.json"
