@@ -73,23 +73,20 @@ qemu_boot_x86_64() {
   echo ""
 
   if [ "${GRAPHICAL}" = "1" ]; then
-  # Pick a display backend available on this host
-    QEMU_DISPLAY="${QEMU_DISPLAY:-}"
-    if [ -z "${QEMU_DISPLAY}" ]; then
+    # Pick a display backend available on this host. A live probe stays in
+    # QEMU's event loop even with -M none, so a working window times out.
+    if [ -z "${QEMU_DISPLAY:-}" ]; then
+      displays=$(qemu-system-x86_64 -display help)
+      QEMU_DISPLAY=none
       for backend in gtk sdl cocoa; do
-        if timeout 2 qemu-system-x86_64 -display ${backend},show-cursor=off -M none </dev/null >/dev/null 2>&1; then
+        [ "$backend" = cocoa ] || [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || continue
+        if printf '%s\n' "$displays" | grep -qx "$backend"; then
           QEMU_DISPLAY="${backend}"
           break
         fi
       done
     fi
-    QEMU_DISPLAY="${QEMU_DISPLAY:-none}"
-    QEMU_OPTS="-machine ${QEMU_MACHINE},accel=${ACCEL} -m ${MEMORY_MB} -smp 2 -no-reboot"
-    if [ "${QEMU_DISPLAY}" = "none" ]; then
-      QEMU_OPTS="${QEMU_OPTS} -display none"
-    else
-      QEMU_OPTS="${QEMU_OPTS} -display ${QEMU_DISPLAY}"
-    fi
+    QEMU_OPTS="-machine ${QEMU_MACHINE},accel=${ACCEL} -m ${MEMORY_MB} -smp 2 -no-reboot -display ${QEMU_DISPLAY}"
     if [ -f "${KERNEL_VIRT_STAMP}" ]; then
       QEMU_OPTS="${QEMU_OPTS} -device virtio-gpu-pci"
     else

@@ -17,6 +17,10 @@ cp "${ROOT_DIR}/scripts/lib/qemu-boot-x86_64.sh" "${TMP_DIR}/scripts/lib/"
 
 cat > "${TMP_DIR}/bin/fake-qemu" <<'EOF'
 #!/bin/sh
+case "$*" in
+  '-display help') printf 'Available display backend types:\nnone\ngtk\nsdl\n'; exit 0 ;;
+  *'-M none'*) exit 124 ;; # A working display stays open until timeout.
+esac
 printf '%s\n' "$@" > "${FAKE_QEMU_ARGS}"
 case "${FAKE_QEMU_MODE}" in
   success) printf 'Alpenglow boot\nlogin:\n'; exec sleep 10 ;;
@@ -103,6 +107,23 @@ QEMU_ACCEL=kvm standalone
 grep -qx 'host' "${TMP_DIR}/args" || fail 'standalone KVM boot hid host CPU features'
 grep -q '^virtio-net-pci,' "${TMP_DIR}/args" || fail 'launcher NIC lacks a built-in driver'
 grep -Fqx "${TMP_DIR}/build/native/initramfs.cpio.lz4" "${TMP_DIR}/args" || fail 'launcher missed LZ4'
+
+graphical() (
+  export PATH="${TMP_DIR}/bin:${PATH}" FAKE_QEMU_ARGS="${TMP_DIR}/args" FAKE_QEMU_MODE=login-exit
+  require_cmd() { command -v "$1" >/dev/null; }
+  OUT_DIR=${TMP_DIR}/build/native
+  KERNEL_IMAGE=$OUT_DIR/vmlinuz INITRAMFS=$OUT_DIR/initramfs.cpio.lz4 KERNEL_VIRT_STAMP=$OUT_DIR/.kernel-virtio-gpu.ok
+  GRAPHICAL=1 EFI=0 BOOT_MODE=diskless QEMU_MACHINE=q35,sata=off ACCEL=tcg MEMORY_MB=4096 QEMU_CPU=
+  DISPLAY=$1 WAYLAND_DISPLAY='' QEMU_DISPLAY=$2
+  . "${ROOT_DIR}/scripts/lib/qemu-boot-x86_64.sh"
+  qemu_boot_x86_64 >/dev/null
+)
+graphical :0 ''
+grep -qx gtk "${TMP_DIR}/args" || fail 'graphical boot hid an available display'
+graphical '' ''
+grep -qx none "${TMP_DIR}/args" || fail 'headless host cannot open a local window'
+graphical :0 sdl
+grep -qx sdl "${TMP_DIR}/args" || fail 'graphical boot ignored the selected display'
 
 expect_ok bench-boot-aarch64.sh success hvf
 grep -qx 'virt,accel=hvf' "${TMP_DIR}/args" || fail 'aarch64 HVF was not passed to QEMU'

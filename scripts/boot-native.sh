@@ -57,7 +57,7 @@ ACCEL="${ACCEL:-}"
 if [ -z "$ACCEL" ] && [ "${ARCH}" = x86_64 ]; then
   if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
     ACCEL=kvm
-  elif timeout 2 qemu-system-x86_64 -machine ${QEMU_MACHINE},accel=hvf -M none </dev/null >/dev/null 2>&1; then
+  elif qemu-system-x86_64 -accel help 2>/dev/null | grep -qx hvf; then
     ACCEL=hvf
   else
     ACCEL=tcg
