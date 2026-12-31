@@ -9,6 +9,7 @@ mkdir -p "${TMP_DIR}/scripts/lib" "${TMP_DIR}/bin" \
   "${TMP_DIR}/build/native" "${TMP_DIR}/build/cross/aarch64"
 cp "${ROOT_DIR}/scripts/bench-boot.sh" "${ROOT_DIR}/scripts/bench-boot-aarch64.sh" "${TMP_DIR}/scripts/"
 cp "${ROOT_DIR}/scripts/lib/time-qemu-login.py" "${TMP_DIR}/scripts/lib/"
+cp "${ROOT_DIR}/scripts/lib/qemu-boot-x86_64.sh" "${TMP_DIR}/scripts/lib/"
 : > "${TMP_DIR}/build/native/vmlinuz"
 : > "${TMP_DIR}/build/native/initramfs.cpio.gz"
 : > "${TMP_DIR}/build/cross/aarch64/vmlinuz"
@@ -79,6 +80,17 @@ touch "${TMP_DIR}/build/native/initramfs.cpio.lz4" "${TMP_DIR}/build/native/vmli
 FAST=1 expect_ok bench-boot.sh success tcg
 grep -qx 'q35,accel=tcg' "${TMP_DIR}/args" || fail 'Fast changed the requested accelerator'
 if grep -qx -- '-initrd' "${TMP_DIR}/args"; then fail 'Fast loaded the embedded initramfs twice'; fi
+
+# The standalone launcher must boot the same files as the benchmark.
+standalone() {
+  env PATH="${TMP_DIR}/bin:${PATH}" FAKE_QEMU_ARGS="${TMP_DIR}/args" FAKE_QEMU_MODE=login-exit \
+    QEMU_HEADLESS=1 sh "${ROOT_DIR}/system/backends/appliance/scripts/qemu.sh" "${TMP_DIR}/build/native" >/dev/null
+}
+standalone
+if grep -qx -- '-initrd' "${TMP_DIR}/args"; then fail 'launcher loaded Fast twice'; fi
+rm "${TMP_DIR}/build/native/.kernel-fast.ok" "${TMP_DIR}/build/native/initramfs.cpio.gz"
+standalone
+grep -Fqx "${TMP_DIR}/build/native/initramfs.cpio.lz4" "${TMP_DIR}/args" || fail 'launcher missed LZ4'
 
 expect_ok bench-boot-aarch64.sh success hvf
 grep -qx 'virt,accel=hvf' "${TMP_DIR}/args" || fail 'aarch64 HVF was not passed to QEMU'

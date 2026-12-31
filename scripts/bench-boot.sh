@@ -5,13 +5,8 @@ set -eu
 ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 KERNEL="${ROOT_DIR}/build/native/vmlinuz"
 OUT_DIR="${ROOT_DIR}/build/native"
-# Different editions leave different codecs in the same output directory.
-INITRAMFS="${OUT_DIR}/initramfs.cpio.lz4"
-for file in "${OUT_DIR}/initramfs.cpio.zst" "${OUT_DIR}/initramfs.cpio.gz"; do
-  if [ -f "$file" ] && { [ ! -f "$INITRAMFS" ] || [ "$file" -nt "$INITRAMFS" ]; }; then
-    INITRAMFS="$file"
-  fi
-done
+. "${ROOT_DIR}/scripts/lib/qemu-boot-x86_64.sh"
+INITRAMFS="$(qemu_native_initramfs "$OUT_DIR")"
 if [ "${FAST:-0}" = 1 ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
   ACCEL="${ACCEL:-kvm}"
 fi
@@ -34,14 +29,7 @@ OUTFILE="${TMP_DIR}/serial.log"
 set --
 if [ "${ACCEL}" = kvm ]; then CPU="${CPU:-host}"; fi
 if [ -n "$CPU" ]; then set -- -cpu "$CPU"; fi
-embedded=0
-for stamp in "${OUT_DIR}/.kernel-fast.ok" "${OUT_DIR}/.kernel-minimal.ok" "${OUT_DIR}/.kernel-desktop.ok"; do
-  if [ -f "$stamp" ] && [ ! "$stamp" -ot "$KERNEL" ] && [ ! "$stamp" -ot "$INITRAMFS" ]; then
-    embedded=1
-    break
-  fi
-done
-if [ "$embedded" = 0 ]; then set -- "$@" -initrd "$INITRAMFS"; fi
+if ! qemu_initramfs_embedded "$OUT_DIR" "$INITRAMFS"; then set -- "$@" -initrd "$INITRAMFS"; fi
 
 # Measure the host interval from VM launch to the serial login marker.
 TOTAL_MS="$(python3 "${ROOT_DIR}/scripts/lib/time-qemu-login.py" "$OUTFILE" qemu-system-x86_64 \

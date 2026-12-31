@@ -42,8 +42,6 @@ BUILD_ONLY="${BUILD_ONLY:-0}"
 if [ "${INITRAMFS:-}" = "" ]; then
   if [ "${ARCH}" = aarch64 ]; then
     INITRAMFS="${OUT_DIR}/initramfs.cpio.gz"
-  elif [ "${BUILD_PROFILE}" = "desktop" ]; then
-    INITRAMFS="${OUT_DIR}/initramfs.cpio.zst"
   elif command -v lz4 >/dev/null 2>&1; then
     INITRAMFS="${OUT_DIR}/initramfs.cpio.lz4"
   else

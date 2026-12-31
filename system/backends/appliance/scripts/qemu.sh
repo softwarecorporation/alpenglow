@@ -1,15 +1,15 @@
 #!/bin/sh
 # QEMU boot for the native appliance backend.
-# Expects build/native/{vmlinuz,initramfs.cpio.zst}.
+# Expects build/native/vmlinuz and the matching initramfs.
 set -eu
 
 ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/../../../.." && pwd)"
+. "${ROOT_DIR}/scripts/lib/qemu-boot-x86_64.sh"
 
 # Accept QEMU_DIR as optional arg for compatibility with CI callers.
 QEMU_DIR="${1:-${ROOT_DIR}/build/native}"
 KERNEL="${QEMU_DIR}/vmlinuz"
-INITRAMFS="${QEMU_DIR}/initramfs.cpio.zst"
-[ -f "${INITRAMFS}" ] || INITRAMFS="${QEMU_DIR}/initramfs.cpio.gz"
+INITRAMFS="$(qemu_native_initramfs "$QEMU_DIR")"
 MEMORY_MB="${QEMU_MEMORY_MB:-${MEMORY_MB:-2048}}"
 ACCEL="${QEMU_ACCEL:-${ACCEL:-tcg}}"
 HEADLESS="${QEMU_HEADLESS:-${HEADLESS:-0}}"
@@ -78,12 +78,17 @@ if [ "${EFI}" = "1" ]; then
   done
 fi
 
+set -- "$@" -kernel "${KERNEL}" -append "${KERNEL_CMDLINE}"
+if ! qemu_initramfs_embedded "${QEMU_DIR}" "${INITRAMFS}"; then
+  set -- "$@" -initrd "${INITRAMFS}"
+fi
+
 if [ -n "${OVMF}" ]; then
   # Try OVMF + kernel EFI stub. If firmware fails (e.g. EFI stub missing), fall through.
-  if "$@" -bios "${OVMF}" -kernel "${KERNEL}" -initrd "${INITRAMFS}" -append "${KERNEL_CMDLINE}" 2>/dev/null; then
+  if "$@" -bios "${OVMF}" 2>/dev/null; then
     exit 0
   fi
 fi
 
 # SeaBIOS / direct kernel boot (no EFI stub or OVMF unavailable)
-exec "$@" -kernel "${KERNEL}" -initrd "${INITRAMFS}" -append "${KERNEL_CMDLINE}"
+exec "$@"

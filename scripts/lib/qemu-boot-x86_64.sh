@@ -3,6 +3,29 @@
 # Expects KERNEL_IMAGE, INITRAMFS, OUT_DIR, and boot-native env (EFI, GRAPHICAL, FAST, …).
 set -eu
 
+# Different editions leave different codecs in the same output directory.
+qemu_native_initramfs() {
+  newest="$1/initramfs.cpio.lz4"
+  for file in "$1/initramfs.cpio.zst" "$1/initramfs.cpio.gz"; do
+    if [ -f "$file" ] && { [ ! -f "$newest" ] || [ "$file" -nt "$newest" ]; }; then
+      newest="$file"
+    fi
+  done
+  printf '%s\n' "$newest"
+}
+
+qemu_initramfs_embedded() {
+  # Only build-kernel-fast.sh embeds an archive. Ignore stamps left by an
+  # older kernel or an older build of the same edition.
+  [ "$2" = "$1/initramfs.cpio.lz4" ] || return 1
+  for stamp in "$1/.kernel-fast.ok" "$1/.kernel-minimal.ok" "$1/.kernel-desktop.ok"; do
+    if [ -f "$stamp" ] && [ ! "$stamp" -ot "$1/vmlinuz" ] && [ ! "$stamp" -ot "$2" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 qemu_ovmf_code() {
   for p in /usr/share/OVMF/OVMF_CODE.fd /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/local/share/qemu/edk2-x86_64-code.fd /opt/homebrew/share/qemu/edk2-x86_64-code.fd /opt/homebrew/Cellar/qemu/*/share/qemu/edk2-x86_64-code.fd; do
     [ -f "$p" ] && { printf '%s\n' "$p"; return 0; }
@@ -75,9 +98,9 @@ qemu_boot_x86_64() {
     KERNEL_CMDLINE="quiet console=ttyS0 init=/init"
   fi
 
-  EMBEDDED_INITRAMFS=""
-  if [ "${FAST}" = "1" ] && [ -f "${OUT_DIR}/.kernel-fast.ok" ] && [ "${KERNEL_IMAGE}" = "${OUT_DIR}/vmlinuz" ]; then
-    EMBEDDED_INITRAMFS="1"
+  set -- -kernel "${KERNEL_IMAGE}" -append "${KERNEL_CMDLINE}"
+  if [ "${KERNEL_IMAGE}" != "${OUT_DIR}/vmlinuz" ] || ! qemu_initramfs_embedded "${OUT_DIR}" "${INITRAMFS}"; then
+    set -- "$@" -initrd "${INITRAMFS}"
   fi
 
   if [ "${EFI}" = "1" ]; then
@@ -91,37 +114,13 @@ qemu_boot_x86_64() {
       elif [ ! -f "${OVMF_VARS}" ]; then
         cp "${OVMF_CODE}" "${OVMF_VARS}" 2>/dev/null || true
       fi
-      if [ -n "${EMBEDDED_INITRAMFS}" ]; then
-        exec qemu-system-x86_64 \
-          ${QEMU_OPTS} \
-          -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
-          -drive if=pflash,format=raw,file="${OVMF_VARS}" \
-          -kernel "${KERNEL_IMAGE}" \
-          -append "${KERNEL_CMDLINE}"
-      else
-        exec qemu-system-x86_64 \
-          ${QEMU_OPTS} \
-          -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
-          -drive if=pflash,format=raw,file="${OVMF_VARS}" \
-          -kernel "${KERNEL_IMAGE}" \
-          -initrd "${INITRAMFS}" \
-          -append "${KERNEL_CMDLINE}"
-      fi
+      exec qemu-system-x86_64 ${QEMU_OPTS} \
+        -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
+        -drive if=pflash,format=raw,file="${OVMF_VARS}" "$@"
     fi
     echo "  → OVMF not found, falling back to SeaBIOS"
   fi
 
   # Legacy BIOS boot
-  if [ -n "${EMBEDDED_INITRAMFS}" ]; then
-    exec qemu-system-x86_64 \
-      ${QEMU_OPTS} \
-      -kernel "${KERNEL_IMAGE}" \
-      -append "${KERNEL_CMDLINE}"
-  else
-    exec qemu-system-x86_64 \
-      ${QEMU_OPTS} \
-      -kernel "${KERNEL_IMAGE}" \
-      -initrd "${INITRAMFS}" \
-      -append "${KERNEL_CMDLINE}"
-  fi
+  exec qemu-system-x86_64 ${QEMU_OPTS} "$@"
 }
