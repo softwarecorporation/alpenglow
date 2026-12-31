@@ -47,7 +47,7 @@ configure() {
     fast) cat "${KCFG}/fast.config" >> .config ;;
   esac
   make ARCH=x86_64 CC="${CC}" olddefconfig >/dev/null
-  want_y "$1" NO_HZ_IDLE HIGH_RES_TIMERS
+  want_y "$1" NO_HZ_IDLE HIGH_RES_TIMERS KVM_GUEST PARAVIRT_CLOCK
   grep -qx 'CONFIG_NR_CPUS=64' .config || fail "$1: expected up to 64 CPUs"
 }
 want_y() {

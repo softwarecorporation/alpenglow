@@ -27,7 +27,7 @@ def measure(args, work, flags):
                "-nodefaults", "-display", "none", "-monitor", "none",
                "-serial", "unix:serial.sock,server=on,wait=off",
                "-kernel", str(args.kernel.resolve()), "-initrd", "bench.cpio",
-               "-append", "console=ttyS0,115200 alpenglow.live=1 init=/init quiet " + flags]
+               "-append", "console=ttyS0,115200 alpenglow.live=1 init=/init quiet printk.time=1 " + flags]
     if args.graphics:
         command += ["-device", "virtio-gpu-pci", "-device", "virtio-keyboard-pci"]
     start = time.monotonic()
@@ -41,11 +41,27 @@ def measure(args, work, flags):
         if args.graphics:
             console.command("for i in $(/bin/busybox seq 1 60); do test -S /run/user/770/wayland-0 "
                             "&& break; sleep 1; done; test -S /run/user/770/wayland-0", "Wayland")
-        console.send("/kernel-probe && echo PROBE-OK || echo PROBE-FAILED")
+        console.send("dmesg | grep -E 'smp: |Run /init|Unpacking initramfs|Freeing initrd'; "
+                     "cat /sys/devices/system/clocksource/clocksource0/available_clocksource; "
+                     "/kernel-probe && echo PROBE-OK || echo PROBE-FAILED")
         result = console.expect(rb"\nPROBE-OK\r?\n", "kernel probe", reject=rb"\nPROBE-FAILED")
         record = json.loads(re.search(rb"kernel-bench (\{[^\r\n]+\})", result).group(1))
         if record["cpus"] != (2 if "maxcpus=2" in flags else 4):
             raise RuntimeError("guest CPU count does not match the requested control")
+        expect_clock = args.accel == "kvm" and flags not in ("nopv", "no-kvmclock")
+        if (b"kvm-clock" in result) != expect_clock:
+            raise RuntimeError("unexpected KVM clock availability for " + (flags or "default"))
+
+        # These are guest intervals. Initramfs decompression and driver startup overlap.
+        def stamp(marker):
+            match = re.search(rb"\[\s*([0-9.]+)\] " + marker, result)
+            if not match:
+                raise RuntimeError(f"missing kernel timestamp: {marker!r}")
+            return float(match.group(1)) * 1000
+
+        record["secondary_cpus_ms"] = round(stamp(b"smp: Brought up") - stamp(b"smp: Bringing up"), 2)
+        record["initrd_ms"] = round(stamp(b"Freeing initrd") - stamp(b"Unpacking initramfs"), 2)
+        record["init_ms"] = round(stamp(b"Run /init"), 2)
         return {"login_ms": login_ms, **record}
     finally:
         if console:
@@ -61,6 +77,8 @@ def main():
     parser.add_argument("--graphics", action="store_true", help="boot the Wayland session")
     args = parser.parse_args()
     modes = ["maxcpus=2 nohz=off highres=off", "maxcpus=2", ""]
+    if args.accel == "kvm":
+        modes.extend(["nopv", "no-kvmclock"])
     results = {mode: [] for mode in modes}
     print(subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0], args.accel)
     print("Host CPUs:", os.cpu_count(), "load average:", os.getloadavg())

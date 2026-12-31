@@ -52,8 +52,8 @@ int main(void)
 {
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     struct timespec resolution;
-    CHECK(cpus > 0 && clock_getres(CLOCK_MONOTONIC, &resolution) == 0);
     CHECK(sleep(2) == 0);
+    CHECK(cpus > 0 && clock_getres(CLOCK_MONOTONIC, &resolution) == 0);
     long long before = local_timers();
     int64_t start = now_ns();
     CHECK(sleep(5) == 0);
