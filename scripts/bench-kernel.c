@@ -2,11 +2,13 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -93,12 +95,28 @@ static double roundtrips(int service_cpu)
     return elapsed_ms;
 }
 
+// Wake on a 120 Hz schedule. These are timer deadlines, not rendered frames.
+static double wake_p95_us(void)
+{
+    int64_t late[120];
+    int64_t start = now_ns();
+    for (int i = 0; i < 120; i++) {
+        int64_t deadline = start + (i + 1) * 1000000000LL / 120;
+        struct timespec target = {.tv_sec = deadline / 1000000000, .tv_nsec = deadline % 1000000000};
+        CHECK(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, NULL) == 0);
+        late[i] = now_ns() - deadline;
+        CHECK(late[i] >= 0);
+    }
+    qsort(late, 120, sizeof(*late), compare);
+    return late[113] / 1e3;
+}
+
 int main(void)
 {
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     struct timespec resolution;
     CHECK(sleep(2) == 0);
-    CHECK(cpus >= 2 && clock_getres(CLOCK_MONOTONIC, &resolution) == 0);
+    CHECK(cpus >= 2 && cpus <= 4 && clock_getres(CLOCK_MONOTONIC, &resolution) == 0);
     puts("IDLE-BEGIN");
     fflush(stdout);
     long long before = local_timers();
@@ -121,17 +139,7 @@ int main(void)
     }
     qsort(elapsed, 501, sizeof(*elapsed), compare);
 
-    // Wake on a 120 Hz schedule. These are timer deadlines, not rendered frames.
-    int64_t late[120];
-    start = now_ns();
-    for (int i = 0; i < 120; i++) {
-        int64_t deadline = start + (i + 1) * 1000000000LL / 120;
-        struct timespec target = {.tv_sec = deadline / 1000000000, .tv_nsec = deadline % 1000000000};
-        CHECK(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, NULL) == 0);
-        late[i] = now_ns() - deadline;
-        CHECK(late[i] >= 0);
-    }
-    qsort(late, 120, sizeof(*late), compare);
+    double wake_us = wake_p95_us();
 
     // Include program startup and reading system files, not just CPU throughput.
     start = now_ns();
@@ -210,13 +218,47 @@ int main(void)
     pin(0);
     double same_ms = roundtrips(0);
     double cross_ms = roundtrips(1);
+
+    // Repeat with competition on every online CPU. Each worker signals after
+    // pinning, stays runnable until stopped, and must accrue actual CPU time.
+    puts("LOAD-BEGIN");
+    fflush(stdout);
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    for (int i = 0; i < cpus; i++) {
+        workers[i] = fork();
+        CHECK(workers[i] >= 0);
+        if (!workers[i]) {
+            pin(i);
+            int64_t limit = now_ns() + 60000000000LL;
+            CHECK(write(ready[1], "x", 1) == 1);
+            while (now_ns() < limit) {}
+            _exit(1);
+        }
+    }
+    close(ready[1]);
+    char started;
+    for (int i = 0; i < cpus; i++)
+        CHECK(read(ready[0], &started, 1) == 1);
+    close(ready[0]);
+    double busy_wake_us = wake_p95_us();
+    double busy_ipc_ms = roundtrips(1);
+    for (int i = 0; i < cpus; i++) {
+        struct rusage usage;
+        int status;
+        CHECK(kill(workers[i], SIGTERM) == 0);
+        CHECK(wait4(workers[i], &status, 0, &usage) == workers[i]);
+        CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+        CHECK(usage.ru_utime.tv_sec || usage.ru_utime.tv_usec || usage.ru_stime.tv_sec || usage.ru_stime.tv_usec);
+    }
     printf("kernel-bench {\"cpus\":%ld,\"resolution_ns\":%ld,\"local_timers_s\":%.2f,"
            "\"sleep100_us\":%.2f,\"sleep100_p95_us\":%.2f,\"late120hz_p95_us\":%.2f,"
            "\"shell50_ms\":%.2f,\"four_workers_ms\":%.2f,\"ipc4000_ms\":%.2f,"
            "\"ipc_same_ms\":%.2f,\"ipc_cross_ms\":%.2f,"
+           "\"busy_late120hz_p95_us\":%.2f,\"busy_ipc_cross_ms\":%.2f,"
            "\"tmpfs1000_ms\":%.2f,\"swapped_kb\":%ld}\n",
            cpus, resolution.tv_nsec, interrupts * 1e9 / idle, elapsed[250] / 1e3,
-           elapsed[475] / 1e3, late[113] / 1e3, shell_ms, work_ms, ipc_ms, same_ms, cross_ms,
-           files_ms, swapped_kb);
+           elapsed[475] / 1e3, wake_us, shell_ms, work_ms, ipc_ms, same_ms, cross_ms,
+           busy_wake_us, busy_ipc_ms, files_ms, swapped_kb);
     return 0;
 }

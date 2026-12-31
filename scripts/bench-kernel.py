@@ -47,6 +47,16 @@ def measure(args, work, mode, machine):
         console.expect(b"login:", "boot", reject=b"Kernel panic")
         login_ms = round((time.monotonic() - start) * 1000, 2)
         console.first_login()
+        if "initcall_debug" in flags.split():
+            # Keep tracing out of timed boots. Select kernel events in the guest
+            # so a large log cannot truncate the serial buffer or expose a login.
+            console.send("dmesg | grep -E 'initcall .* after [0-9]{4,} usecs|APIC timer|calibrat|"
+                         "smp: |raid6: |Unpacking initramfs|Freeing initrd|Run /init'; echo TRACE-END")
+            trace = console.expect(rb"\nTRACE-END\r?\n", "startup profile")
+            for line in trace.splitlines():
+                if re.match(rb"^\[\s*[0-9]+\.[0-9]+\] ", line):
+                    print(line.decode(errors="replace"))
+            return
         if args.graphics:
             console.command("for i in $(/bin/busybox seq 1 60); do test -S /run/user/770/wayland-0 "
                             "&& break; sleep 1; done; test -S /run/user/770/wayland-0", "Wayland")
@@ -69,15 +79,17 @@ def measure(args, work, mode, machine):
         result += console.expect(rb"\n?IDLE-END\r?\n", "idle end", reject=rb"\nPROBE-FAILED")
         if args.accel == "kvm":
             after = host_ticks(proc.pid)
-        result += console.expect(rb"\nPROBE-OK\r?\n", "kernel probe", reject=rb"\nPROBE-FAILED")
+        result += console.expect(rb"\n?LOAD-BEGIN\r?\n", "load start", reject=rb"\nPROBE-FAILED")
         if args.accel == "kvm":
             end = host_ticks(proc.pid)
+        result += console.expect(rb"\nPROBE-OK\r?\n", "kernel probe", reject=rb"\nPROBE-FAILED")
         record = json.loads(re.search(rb"kernel-bench (\{[^\r\n]+\})", result).group(1))
         record["available_kb"] = int(re.search(rb"MemAvailable:\s+(\d+) kB", result).group(1))
         if args.accel == "kvm":
             tick_ms = 1000 / os.sysconf("SC_CLK_TCK")
             record["host_idle_cpu_ms"] = (after - before) * tick_ms
             record["host_work_cpu_ms"] = (end - after) * tick_ms
+            record["host_busy_cpu_ms"] = (host_ticks(proc.pid) - end) * tick_ms
         if polling:
             console.send(counters + "usage; " + counters + "time; echo POLL-END")
             result += console.expect(rb"\nPOLL-END\r?\n", "polling counters")
@@ -139,6 +151,8 @@ def main():
         archives["reference.cpio"] = args.reference[1]
     # Only the diskless VM can omit the controller. ISO boots still need it.
     modes = [(flags, "q35") for flags in controls] + [("", "q35,sata=off")]
+    if args.accel == "kvm":
+        modes.append(("cpuidle_haltpoll.force=1", "q35,sata=off"))
     results = {mode: [] for mode in modes}
     print(subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0], args.accel)
     print("Host CPUs:", os.cpu_count(), "load average:", os.getloadavg())
@@ -160,6 +174,8 @@ def main():
                 results[mode].append(sample)
                 print(json.dumps({"trial": trial + 1, "mode": flags or "default", "machine": machine, **sample}), flush=True)
             modes = modes[1:] + modes[:1]
+        print("Separate untimed boot: slow initcalls and calibration", flush=True)
+        measure(args, work, "initcall_debug log_buf_len=1M apic=verbose", "q35,sata=off")
 
     for (flags, machine), samples in results.items():
         print(machine, flags or "default", "median [min, max]")
