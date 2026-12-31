@@ -16,6 +16,7 @@ qemu_ovmf_vars() {
     "${1%CODE_4M.fd}VARS_4M.fd" \
     "${1%CODE.4m.fd}VARS.4m.fd" \
     "$(dirname "$1")/edk2-x86_64-vars.fd" \
+    "$(dirname "$1")/edk2-i386-vars.fd" \
     /opt/homebrew/share/qemu/edk2-x86_64-vars.fd \
     /usr/share/OVMF/OVMF_VARS.fd \
     /usr/share/OVMF/OVMF_VARS_4M.fd \
