@@ -75,19 +75,25 @@ class Console:
         self.send(password)
         self.expect(rb"retype password:", "password confirmation")
         self.send(password)
+        self.authenticate(password)
+        return password
+
+    def authenticate(self, password):
         self.expect(rb"password:", "password authentication", reject=rb"passwords do not match|new password:")
         self.send(password)
         # dinit can write another status on the same line as the prompt. Prove
         # that the shell accepted a command, not that the prompt was last.
         self.expect(rb"(?:^|\n)[^\r\n]*[#$] ", "root prompt", reject=rb"login incorrect|login timed out")
         self.command('test "$(id -u)" = 0', "authenticated root shell")
-        return password
 
-    def command(self, command, stage, timeout=90):
+    def command(self, command, stage, timeout=90, *, replies=()):
         token = secrets.token_hex(16)
         # Split the response token so terminal command echo cannot satisfy it.
         self.send(command + "; result=$?; printf '\\n%s%s:%s\\n' '" + token[:16]
                   + "' '" + token[16:] + "' \"$result\"")
+        for prompt, reply in replies:
+            self.expect(prompt, stage, timeout)
+            self.send(reply)
         result = self.expect(token.encode() + rb":([0-9]+)\r?\n", stage, timeout)
         status = re.search(token.encode() + rb":([0-9]+)", result).group(1)
         require(status == b"0", stage + " failed (guest exit " + status.decode() + ")")
@@ -261,24 +267,18 @@ def validate(image, work):
                     console.expect(rb"login:", "getty login prompt")
                     if boot == 0:
                         wrong_password = console.first_login()
-                        console.send("/bin/busybox passwd -a sha512 root")
-                        console.expect(rb"new password:", "root password change")
                         password = "Ag!" + secrets.token_urlsafe(24)
-                        console.send(password)
-                        console.expect(rb"retype password:", "changed-password confirmation")
-                        console.send(password)
-                        console.expect(rb"(?:^|\n)[^\r\n]*[#$] $", "password change completed")
+                        console.command("/bin/busybox passwd -a sha512 root", "root password change",
+                                        replies=[(rb"new password:", password), (rb"retype password:", password)])
                     else:
                         console.send("root")
                         console.expect(rb"password:", "password authentication", reject=rb"first login on this machine")
                         console.send(wrong_password)
                         console.expect(rb"login incorrect", "wrong-password rejection",
-                                       reject=rb"(?:^|\n)[^\r\n]*[#$] $")
+                                       reject=rb"(?:^|\n)[^\r\n]*[#$] ")
                         console.expect(rb"login:", "login retry")
                         console.send("root")
-                        console.expect(rb"password:", "persisted-password authentication")
-                        console.send(password)
-                        console.expect(rb"(?:^|\n)[^\r\n]*[#$] $", "authenticated root shell")
+                        console.authenticate(password)
                     console.command(
                         "/bin/busybox awk '$2 == \"/state\" && $3 == \"bcachefs\" && "
                         "$4 ~ /(^|,)rw(,|$)/ {ok=1} END {exit !ok}' /proc/mounts && "

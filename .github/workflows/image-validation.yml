@@ -95,6 +95,7 @@ jobs:
           test "$(gcc -dumpversion | cut -d. -f1)" = 15
           test "$(zig version)" = 0.16.0
       - name: Build exact candidate with the unmodified full image script
+        id: candidate
         env:
           ALPENGLOW_ARCH: x86_64
           ALPENGLOW_EDITION: potato
@@ -130,6 +131,7 @@ jobs:
           sha256sum -c evidence/compressed-image.sha256
           git diff --exit-code
       - name: Compare idle timers, wake latency and four parallel workers
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
         run: |
           set -euo pipefail
           bench=(python3 scripts/bench-kernel.py build/release/vmlinuz build/release/initramfs.cpio.lz4)
