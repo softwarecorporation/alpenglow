@@ -26,7 +26,7 @@ def host_ticks(pid):
 
 def measure(args, work, mode, machine):
     reference = mode == "reference"
-    flags = "" if reference else mode
+    flags, _, probe = ("" if reference else mode).partition("/")
     disk = mode in ("candidate-disk", "reference-disk")
     serial = work / "serial.sock"
     serial.unlink(missing_ok=True)
@@ -84,7 +84,7 @@ def measure(args, work, mode, machine):
                      "clock=/sys/devices/system/clocksource/clocksource0; "
                      "cat $clock/available_clocksource; echo ACTIVE $(cat $clock/current_clocksource); "
                      "grep '^MemAvailable:' /proc/meminfo; "
-                     "/kernel-probe && echo PROBE-OK || echo PROBE-FAILED")
+                     f"/kernel-probe {probe} && echo PROBE-OK || echo PROBE-FAILED")
         result = console.expect(rb"\nIDLE-BEGIN\r?\n", "idle start", reject=rb"\nPROBE-FAILED")
         if args.accel == "kvm":
             before = host_ticks(proc.pid)
@@ -97,6 +97,10 @@ def measure(args, work, mode, machine):
         result += console.expect(rb"\nPROBE-OK\r?\n", "kernel probe", reject=rb"\nPROBE-FAILED")
         record = json.loads(re.search(rb"kernel-bench (\{[^\r\n]+\})", result).group(1))
         record["available_kb"] = int(re.search(rb"MemAvailable:\s+(\d+) kB", result).group(1))
+        if (record["busy_slice_ns"] == 250000) != (probe == "short"):
+            raise RuntimeError("foreground slice did not match the requested control")
+        if not 0 <= record["busy_timerfd120hz_p95_us"] <= record["busy_reply120hz_p95_us"]:
+            raise RuntimeError("reply preceded its timer deadline")
         if args.accel == "kvm":
             tick_ms = 1000 / os.sysconf("SC_CLK_TCK")
             record["host_idle_cpu_ms"] = (after - before) * tick_ms
@@ -170,7 +174,8 @@ def main():
     # Only the diskless VM can omit the controller. ISO boots still need it.
     modes = [(flags, "q35") for flags in controls] + [("", "q35,sata=off"), ("pci=lastbus=0", "q35,sata=off")]
     if args.accel == "kvm":
-        modes.extend([("cpuidle_haltpoll.force=1", "q35,sata=off"), ("preempt=full", "q35,sata=off")])
+        modes.extend((mode, "q35,sata=off") for mode in (
+            "cpuidle_haltpoll.force=1", "preempt=full", "preempt=lazy/near", "preempt=lazy/short", "preempt=full/short"))
     if args.disks:
         modes.extend([("candidate-disk", "q35"), ("reference-disk", "q35")])
     results = {mode: [] for mode in modes}

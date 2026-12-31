@@ -1,6 +1,8 @@
 // Guest probe for bench-kernel.py. Never installed on the release image.
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <linux/sched.h>
+#include <linux/sched/types.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -10,6 +12,8 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -62,9 +66,46 @@ static void pin(int cpu)
     CHECK(sched_setaffinity(0, sizeof(mask), &mask) == 0 && sched_getcpu() == cpu);
 }
 
-// A local client and service exchange a sequence number in both directions.
-static double roundtrips(int service_cpu)
+// Wake on a 120 Hz schedule. These are timer deadlines, not rendered frames.
+static int64_t wake_at(int64_t start, int i, int timer)
 {
+    int64_t deadline = start + (i + 1) * 1000000000LL / 120;
+    struct timespec target = {.tv_sec = deadline / 1000000000, .tv_nsec = deadline % 1000000000};
+    if (timer < 0) {
+        CHECK(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, NULL) == 0);
+    } else {
+        // Gamescope's default Wayland backend arms a one-shot timerfd.
+        struct itimerspec spec = {.it_value = target};
+        uint64_t expirations;
+        CHECK(timerfd_settime(timer, TFD_TIMER_ABSTIME, &spec, NULL) == 0);
+        CHECK(read(timer, &expirations, sizeof(expirations)) == sizeof(expirations) && expirations == 1);
+    }
+    return deadline;
+}
+
+static double p95_us(int64_t *late)
+{
+    qsort(late, 120, sizeof(*late), compare);
+    CHECK(late[0] >= 0);
+    return late[113] / 1e3;
+}
+
+static struct sched_attr fair_attributes(void)
+{
+    struct sched_attr attr = {0};
+    CHECK(syscall(SYS_sched_getattr, 0, &attr, sizeof(attr), 0) == 0);
+    CHECK(attr.sched_policy == SCHED_OTHER);
+    return attr;
+}
+
+// A local client and service exchange a sequence number in both directions.
+// Measure either a burst in ms or lateness until a checked reply at 120 Hz.
+static double roundtrips(int service_cpu, double *timer_p95_us)
+{
+    int paced = timer_p95_us != NULL;
+    int count = paced ? 120 : 4000;
+    int64_t wake[120], late[120];
+    struct sched_attr client = fair_attributes();
     int pair[2];
     CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
     pid_t service = fork();
@@ -73,7 +114,9 @@ static double roundtrips(int service_cpu)
         close(pair[0]);
         if (service_cpu >= 0)
             pin(service_cpu);
-        for (int i = 0; i < 4000; i++) {
+        struct sched_attr server = fair_attributes();
+        CHECK(server.sched_runtime == client.sched_runtime && server.sched_nice == client.sched_nice);
+        for (int i = 0; i < count; i++) {
             int request;
             CHECK(read(pair[1], &request, sizeof(request)) == sizeof(request) && request == i);
             request++;
@@ -82,37 +125,44 @@ static double roundtrips(int service_cpu)
         _exit(0);
     }
     close(pair[1]);
+    int timer = paced ? timerfd_create(CLOCK_MONOTONIC, 0) : -1;
+    CHECK(!paced || timer >= 0);
     int64_t start = now_ns();
-    for (int i = 0; i < 4000; i++) {
+    for (int i = 0; i < count; i++) {
+        int64_t deadline = paced ? wake_at(start, i, timer) : 0;
+        if (paced)
+            wake[i] = now_ns() - deadline;
         int reply;
         CHECK(write(pair[0], &i, sizeof(i)) == sizeof(i));
         CHECK(read(pair[0], &reply, sizeof(reply)) == sizeof(reply) && reply == i + 1);
+        if (paced)
+            late[i] = now_ns() - deadline;
     }
     double elapsed_ms = (now_ns() - start) / 1e6;
+    if (paced) {
+        close(timer);
+        *timer_p95_us = p95_us(wake);
+    }
     close(pair[0]);
     int status;
     CHECK(waitpid(service, &status, 0) == service && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    return elapsed_ms;
+    return paced ? p95_us(late) : elapsed_ms;
 }
 
-// Wake on a 120 Hz schedule. These are timer deadlines, not rendered frames.
 static double wake_p95_us(void)
 {
     int64_t late[120];
     int64_t start = now_ns();
     for (int i = 0; i < 120; i++) {
-        int64_t deadline = start + (i + 1) * 1000000000LL / 120;
-        struct timespec target = {.tv_sec = deadline / 1000000000, .tv_nsec = deadline % 1000000000};
-        CHECK(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, NULL) == 0);
+        int64_t deadline = wake_at(start, i, -1);
         late[i] = now_ns() - deadline;
-        CHECK(late[i] >= 0);
     }
-    qsort(late, 120, sizeof(*late), compare);
-    return late[113] / 1e3;
+    return p95_us(late);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    CHECK(argc == 1 || (argc == 2 && (!strcmp(argv[1], "short") || !strcmp(argv[1], "near"))));
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     struct timespec resolution;
     CHECK(sleep(2) == 0);
@@ -176,7 +226,7 @@ int main(void)
     }
     double work_ms = (now_ns() - start) / 1e6;
 
-    double ipc_ms = roundtrips(-1);
+    double ipc_ms = roundtrips(-1, NULL);
 
     // /tmp is tmpfs. This measures metadata and syscall cost, not disk speed.
     char dir[] = "/tmp/bench.XXXXXX";
@@ -216,13 +266,17 @@ int main(void)
     // Compare a local context switch with a cross-vCPU wakeup. Pin only the
     // two test processes, after all the normal scheduler measurements.
     pin(0);
-    double same_ms = roundtrips(0);
-    double cross_ms = roundtrips(1);
+    double same_ms = roundtrips(0, NULL);
+    double cross_ms = roundtrips(1, NULL);
 
     // Repeat with competition on every online CPU. Each worker signals after
     // pinning, stays runnable until stopped, and must accrue actual CPU time.
+    CHECK(setgid(770) == 0 && setuid(770) == 0 && geteuid() == 770);
+    struct sched_attr normal = fair_attributes();
+    CHECK(normal.sched_runtime > 250001);
     puts("LOAD-BEGIN");
     fflush(stdout);
+    start = now_ns();
     int ready[2];
     CHECK(pipe(ready) == 0);
     for (int i = 0; i < cpus; i++) {
@@ -241,8 +295,24 @@ int main(void)
     for (int i = 0; i < cpus; i++)
         CHECK(read(ready[0], &started, 1) == 1);
     close(ready[0]);
+    // Request a shorter fair-scheduler slice only for the foreground pair.
+    // The already-running competitors retain their normal slice and nice value.
+    struct sched_attr attr = normal;
+    if (argc == 2) {
+        // PREEMPT_SHORT compares slices strictly. Isolate that boundary from
+        // the effect of reducing the slice itself by almost an order of magnitude.
+        attr.sched_runtime = !strcmp(argv[1], "short") ? 250000 : normal.sched_runtime - 1;
+        attr.sched_flags = SCHED_FLAG_KEEP_POLICY;
+        CHECK(syscall(SYS_sched_setattr, 0, &attr, 0) == 0);
+        struct sched_attr applied = fair_attributes();
+        CHECK(applied.sched_runtime == attr.sched_runtime && applied.sched_nice == normal.sched_nice);
+    }
     double busy_wake_us = wake_p95_us();
-    double busy_ipc_ms = roundtrips(1);
+    double timer_us;
+    double busy_reply_us = roundtrips(1, &timer_us);
+    double busy_ipc_ms = roundtrips(1, NULL);
+    int64_t worker_us = 0;
+    long switches = 0;
     for (int i = 0; i < cpus; i++) {
         struct rusage usage;
         int status;
@@ -250,15 +320,20 @@ int main(void)
         CHECK(wait4(workers[i], &status, 0, &usage) == workers[i]);
         CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
         CHECK(usage.ru_utime.tv_sec || usage.ru_utime.tv_usec || usage.ru_stime.tv_sec || usage.ru_stime.tv_usec);
+        worker_us += usage.ru_utime.tv_sec * 1000000LL + usage.ru_utime.tv_usec;
+        switches += usage.ru_nivcsw;
     }
+    double worker_pct = worker_us * 100000.0 / ((now_ns() - start) * cpus);
     printf("kernel-bench {\"cpus\":%ld,\"resolution_ns\":%ld,\"local_timers_s\":%.2f,"
            "\"sleep100_us\":%.2f,\"sleep100_p95_us\":%.2f,\"late120hz_p95_us\":%.2f,"
            "\"shell50_ms\":%.2f,\"four_workers_ms\":%.2f,\"ipc4000_ms\":%.2f,"
            "\"ipc_same_ms\":%.2f,\"ipc_cross_ms\":%.2f,"
            "\"busy_late120hz_p95_us\":%.2f,\"busy_ipc_cross_ms\":%.2f,"
+           "\"busy_timerfd120hz_p95_us\":%.2f,\"busy_reply120hz_p95_us\":%.2f,\"busy_slice_ns\":%llu,"
+           "\"worker_user_pct\":%.2f,\"worker_preemptions\":%ld,"
            "\"tmpfs1000_ms\":%.2f,\"swapped_kb\":%ld}\n",
            cpus, resolution.tv_nsec, interrupts * 1e9 / idle, elapsed[250] / 1e3,
            elapsed[475] / 1e3, wake_us, shell_ms, work_ms, ipc_ms, same_ms, cross_ms,
-           busy_wake_us, busy_ipc_ms, files_ms, swapped_kb);
+           busy_wake_us, busy_ipc_ms, timer_us, busy_reply_us, attr.sched_runtime, worker_pct, switches, files_ms, swapped_kb);
     return 0;
 }
