@@ -21,13 +21,19 @@ cat > "${ROOTFS}/usr/local/bin/udev-coldplug" <<'EOF'
 #!/bin/sh
 set -eu
 attempts=0
-until /sbin/udevadm control --reload --timeout=2 2>/dev/null; do
+# eudev sends the reload as soon as it parses the option. Set its timeout first.
+until /sbin/udevadm control --timeout=2 --reload 2>/dev/null; do
   attempts=$((attempts + 1))
-  if [ "${attempts}" -ge 30 ]; then
+  # dinit may start us just before udevd opens its control socket. Retry
+  # quickly for the first 100 ms, then keep the slow-start allowance.
+  if [ "${attempts}" -le 5 ]; then
+    sleep 0.02
+  elif [ "${attempts}" -lt 35 ]; then
+    sleep 1
+  else
     echo 'udevd did not become ready' >&2
     exit 1
   fi
-  sleep 1
 done
 /sbin/udevadm trigger --type=subsystems --action=add
 /sbin/udevadm trigger --type=devices --action=add

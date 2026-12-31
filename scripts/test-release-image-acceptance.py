@@ -68,11 +68,32 @@ class Console:
             self.buffer = (self.buffer + data)[-262144:]
         raise RuntimeError("timeout during " + stage)
 
-    def command(self, command, stage, timeout=90):
+    def first_login(self):
+        password = "Ag!" + secrets.token_urlsafe(24)
+        self.send("root")
+        self.expect(rb"new password:", "first-login password provisioning")
+        self.send(password)
+        self.expect(rb"retype password:", "password confirmation")
+        self.send(password)
+        self.authenticate(password)
+        return password
+
+    def authenticate(self, password):
+        self.expect(rb"password:", "password authentication", reject=rb"passwords do not match|new password:")
+        self.send(password)
+        # dinit can write another status on the same line as the prompt. Prove
+        # that the shell accepted a command, not that the prompt was last.
+        self.expect(rb"(?:^|\n)[^\r\n]*[#$] ", "root prompt", reject=rb"login incorrect|login timed out")
+        self.command('test "$(id -u)" = 0', "authenticated root shell")
+
+    def command(self, command, stage, timeout=90, *, replies=()):
         token = secrets.token_hex(16)
         # Split the response token so terminal command echo cannot satisfy it.
         self.send(command + "; result=$?; printf '\\n%s%s:%s\\n' '" + token[:16]
                   + "' '" + token[16:] + "' \"$result\"")
+        for prompt, reply in replies:
+            self.expect(prompt, stage, timeout)
+            self.send(reply)
         result = self.expect(token.encode() + rb":([0-9]+)\r?\n", stage, timeout)
         status = re.search(token.encode() + rb":([0-9]+)", result).group(1)
         require(status == b"0", stage + " failed (guest exit " + status.decode() + ")")
@@ -209,12 +230,10 @@ def validate(image, work):
         run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", str(disk), str(overlay))
         pcap = work / (name + ".pcap")
         capture = server = None
-        password = "Ag!" + secrets.token_urlsafe(24)
-        wrong_password = "Wrong!" + secrets.token_urlsafe(24)
         marker = secrets.token_hex(16)
         paths = ["/state/.acceptance-marker", "/home/.acceptance-marker", "/opt/oil/.acceptance-marker"]
         serial = work / (name + ".sock")
-        args = ["qemu-system-x86_64", "-machine", "q35", "-m", "768", "-smp", "2",
+        args = ["qemu-system-x86_64", "-machine", "q35", "-m", "768", "-smp", "4",
                 "-display", "none", "-monitor", "none", "-no-reboot",
                 "-serial", "unix:" + str(serial) + ",server=on,wait=off",
                 "-drive", "file=" + str(overlay) + ",format=qcow2,if=virtio",
@@ -246,32 +265,20 @@ def validate(image, work):
                 try:
                     console = Console(proc, serial)
                     console.expect(rb"login:", "getty login prompt")
-                    console.send("root")
                     if boot == 0:
-                        console.expect(rb"new password:", "first-login password provisioning")
-                        console.send(password)
-                        console.expect(rb"retype password:", "password confirmation")
-                        console.send(password)
-                    console.expect(rb"password:", "password authentication",
-                                   reject=rb"first login on this machine" if boot else None)
-                    if boot == 1:
+                        wrong_password = console.first_login()
+                        password = "Ag!" + secrets.token_urlsafe(24)
+                        console.command("/bin/busybox passwd -a sha512 root", "root password change",
+                                        replies=[(rb"new password:", password), (rb"retype password:", password)])
+                    else:
+                        console.send("root")
+                        console.expect(rb"password:", "password authentication", reject=rb"first login on this machine")
                         console.send(wrong_password)
                         console.expect(rb"login incorrect", "wrong-password rejection",
-                                       reject=rb"(?:^|\n)[^\r\n]*[#$] $")
+                                       reject=rb"(?:^|\n)[^\r\n]*[#$] ")
                         console.expect(rb"login:", "login retry")
                         console.send("root")
-                        console.expect(rb"password:", "persisted-password authentication")
-                    console.send(password)
-                    console.expect(rb"(?:^|\n)[^\r\n]*[#$] $", "authenticated root shell")
-                    if boot == 0:
-                        console.send("/bin/busybox passwd -a sha512 root")
-                        console.expect(rb"new password:", "root password change")
-                        wrong_password = password
-                        password = "Ag!" + secrets.token_urlsafe(24)
-                        console.send(password)
-                        console.expect(rb"retype password:", "changed-password confirmation")
-                        console.send(password)
-                        console.expect(rb"(?:^|\n)[^\r\n]*[#$] $", "password change completed")
+                        console.authenticate(password)
                     console.command(
                         "/bin/busybox awk '$2 == \"/state\" && $3 == \"bcachefs\" && "
                         "$4 ~ /(^|,)rw(,|$)/ {ok=1} END {exit !ok}' /proc/mounts && "
@@ -281,6 +288,20 @@ def validate(image, work):
                         name + " writable state and saved root password")
                     print(name + ": PASS authenticated console, writable bcachefs and private saved password "
                           + ("(initial boot)" if boot == 0 else "(after reboot)"), flush=True)
+                    console.command(
+                        "grep -qx 0-3 /sys/devices/system/cpu/online && "
+                        "grep -qx bbr /proc/sys/net/ipv4/tcp_congestion_control && "
+                        "grep -qx fq /proc/sys/net/core/default_qdisc && "
+                        "test -d /run/user/0 && /bin/busybox awk '$2 == \"/proc\" {p++} "
+                        "$2 == \"/run\" {r++; secure=($4 ~ /(^|,)noexec(,|$)/)} "
+                        "END {exit !(p==1 && r==1 && secure)}' /proc/mounts",
+                        name + " CPU, TCP and init mounts")
+                    console.command(
+                        "i=0; until grep -q '^/dev/zram0[[:space:]]' /proc/swaps; do "
+                        "i=$((i+1)); [ \"$i\" -lt 10 ] || break; sleep 1; done; "
+                        "grep -q '^/dev/zram0[[:space:]]' /proc/swaps",
+                        name + " active compressed swap")
+                    print(name + ": PASS four CPUs, BBR/fq, single init mounts and active zram", flush=True)
                     console.command(
                         "i=0; until /bin/busybox ifconfig eth0 | grep -q '192.0.2.20'; do "
                         "i=$((i+1)); [ \"$i\" -lt 30 ] || break; sleep 1; done; "

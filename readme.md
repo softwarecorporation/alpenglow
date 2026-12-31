@@ -4,7 +4,7 @@
 > Desktop images and graphical features are unstable, testing-only, and still under active development.
 
 General-purpose musl Linux distribution. dinit init, Oil packages.
-**Boots to login in &lt;1s** on native virt (x86_64 KVM or aarch64 HVF).
+Potato reached the login prompt in [162 ms with direct kernel boot or 2.24 seconds from disk](#x86_64-startup-and-responsiveness) on x86_64 KVM.
 
 Root model:
 - **Immutable rootfs** — initramfs loads the complete OS into RAM from an erofs or squashfs image
@@ -106,6 +106,32 @@ Kernel configs live at `system/backends/appliance/kernel/`.
 Public SKUs: `fast` (zero-overhead: FAST kernel, Zig init, no `/state` compression, snapshots or kernel policy), `potato` (small general-purpose OS), `desktop`, `internet`. Default is `potato`. `minimal` is an alias for `potato`. `standard` is `potato` plus toolchain. Matrix, aliases, and asset names: [docs/editions-and-roles.md](docs/editions-and-roles.md).
 
 ## Performance
+
+### x86_64 startup and responsiveness
+
+The Potato disk reached the serial login prompt in **2.24 seconds**, down from 6.60 seconds in v0.1.960. A shorter Limine menu saved four seconds. Direct kernel boot skips the menu and the state disk.
+
+The [85-boot comparison](https://github.com/softwarecorporation/alpenglow/actions/runs/52958138460) on 2026-12-31 used Linux 7.4, QEMU 10.2.1 with KVM, four virtual CPUs and 1 GiB of RAM. Values are medians with ranges across five interleaved boots per setting. The first row compares complete disks. The remaining rows isolate one change at a time on the same kernel and RAM root.
+
+| Measurement | Control | With the change |
+|---|---:|---:|
+| SeaBIOS disk boot to login, v0.1.960 vs. candidate | 6.60 s (6.54–6.66) | 2.24 s (2.23–2.28) |
+| Direct boot, empty SATA ports vs. no controller | 662 ms (660–667) | 335 ms (331–347) |
+| Direct boot without SATA, scan all PCI buses vs. bus 0 | 335 ms (331–347) | 162 ms (156–168) |
+| Secondary CPU startup, KVM clock off vs. on | 37.1 ms (35.1–38.1) | 5.08 ms (5.07–5.09) |
+| Four CPU workers, two vs. four CPUs online | 118 ms (117–122) | 60 ms (59–60) |
+| Idle timer interrupts per second, periodic vs. tickless, two CPUs | 2,000 (2,000–2,000) | 12.2 (11–13.2) |
+| QEMU CPU time in five idle seconds, periodic vs. tickless, two CPUs | 250 ms (240–260) | 50 ms (50–60) |
+| 120 Hz `timerfd` wake lateness at p95 under load, low vs. high resolution, two CPUs | 859 µs (823–884) | 27 µs (18–66) |
+| 4,000 cross-CPU socket round trips under load, lazy vs. full preemption | 7.93 s (7.54–7.95) | 360 ms (348–367) |
+
+Only the diskless QEMU launchers skip empty SATA ports and absent PCI buses. Disk and ISO images retain hardware discovery. The kernel defaults to full preemption on x86_64. Append `preempt=lazy` to compare the previous policy.
+
+The socket test checks every reply with a competing worker on each CPU. Full preemption cut the elapsed time by a factor of 22, consistent with the [earlier run](https://github.com/softwarecorporation/alpenglow/actions/runs/52953454821). Without competition, both policies took about 75 ms. Shell launch times also overlapped. The timer test measures how late a task wakes up, not game frame rates.
+
+To repeat the comparison on a Linux host with KVM, build Potato and run `python3 scripts/bench-kernel.py build/native/vmlinuz build/native/initramfs.cpio.lz4 --accel kvm`. The probe runs from a separate archive in memory. Add `--reference OLD_KERNEL OLD_INITRD` for the earlier release and `--disks NEW_RAW_DISK OLD_RAW_DISK` to time disk boots with disposable overlays.
+
+### Earlier software emulation results
 
 `fast` vs `potato` measured 2026-10-28 (x86_64 kernels, QEMU TCG on an arm64 Mac, `scripts/bench-boot.sh`, n=12): `fast` median **2590 ms** to login, 5891072 B kernel with embedded initramfs, 37 MB used at login; `potato` median **3335 ms**, 9528320 B, 42 MB. Details and `/state` compression/snapshot costs: [docs/editions-and-roles.md](docs/editions-and-roles.md).
 

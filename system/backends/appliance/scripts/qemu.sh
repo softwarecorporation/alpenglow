@@ -1,21 +1,22 @@
 #!/bin/sh
 # QEMU boot for the native appliance backend.
-# Expects build/native/{vmlinuz,initramfs.cpio.zst}.
+# Expects build/native/vmlinuz and the matching initramfs.
 set -eu
 
 ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/../../../.." && pwd)"
+. "${ROOT_DIR}/scripts/lib/qemu-boot-x86_64.sh"
 
 # Accept QEMU_DIR as optional arg for compatibility with CI callers.
 QEMU_DIR="${1:-${ROOT_DIR}/build/native}"
 KERNEL="${QEMU_DIR}/vmlinuz"
-INITRAMFS="${QEMU_DIR}/initramfs.cpio.zst"
-[ -f "${INITRAMFS}" ] || INITRAMFS="${QEMU_DIR}/initramfs.cpio.gz"
+INITRAMFS="$(qemu_native_initramfs "$QEMU_DIR")"
 MEMORY_MB="${QEMU_MEMORY_MB:-${MEMORY_MB:-2048}}"
 ACCEL="${QEMU_ACCEL:-${ACCEL:-tcg}}"
 HEADLESS="${QEMU_HEADLESS:-${HEADLESS:-0}}"
 EFI="${QEMU_EFI:-${EFI:-0}}"
 VNC="${QEMU_VNC:-}"
-KERNEL_CMDLINE="${KERNEL_CMDLINE:-quiet console=ttyS0 init=/init}"
+MACHINE=q35,sata=off
+KERNEL_CMDLINE="${KERNEL_CMDLINE:-$(qemu_diskless_cmdline "$MACHINE" 'quiet console=ttyS0,115200 init=/init')}"
 
 if [ -z "${MEMORY_MB}" ]; then
   echo "ERROR: MEMORY_MB must not be empty." >&2; exit 1
@@ -57,7 +58,10 @@ command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "missing qemu-system-x86
 [ -f "${KERNEL}" ] || { echo "missing kernel: ${KERNEL}"; exit 1; }
 [ -f "${INITRAMFS}" ] || { echo "missing initramfs: ${INITRAMFS}"; exit 1; }
 
-set -- qemu-system-x86_64 -machine "q35,accel=${ACCEL}" -m "${MEMORY_MB}" -smp 2 -no-reboot
+set -- qemu-system-x86_64 -machine "${MACHINE},accel=${ACCEL}" -m "${MEMORY_MB}" -smp 2 -no-reboot \
+  -device virtio-net-pci,romfile=,netdev=net0 -netdev user,id=net0
+if [ "${ACCEL}" = kvm ]; then QEMU_CPU="${QEMU_CPU:-host}"; fi
+if [ -n "${QEMU_CPU:-}" ]; then set -- "$@" -cpu "${QEMU_CPU}"; fi
 
 if [ "${HEADLESS}" = "1" ]; then
   set -- "$@" -nographic
@@ -78,12 +82,17 @@ if [ "${EFI}" = "1" ]; then
   done
 fi
 
+set -- "$@" -kernel "${KERNEL}" -append "${KERNEL_CMDLINE}"
+if ! qemu_initramfs_embedded "${QEMU_DIR}" "${INITRAMFS}"; then
+  set -- "$@" -initrd "${INITRAMFS}"
+fi
+
 if [ -n "${OVMF}" ]; then
   # Try OVMF + kernel EFI stub. If firmware fails (e.g. EFI stub missing), fall through.
-  if "$@" -bios "${OVMF}" -kernel "${KERNEL}" -initrd "${INITRAMFS}" -append "${KERNEL_CMDLINE}" 2>/dev/null; then
+  if "$@" -bios "${OVMF}" 2>/dev/null; then
     exit 0
   fi
 fi
 
 # SeaBIOS / direct kernel boot (no EFI stub or OVMF unavailable)
-exec "$@" -kernel "${KERNEL}" -initrd "${INITRAMFS}" -append "${KERNEL_CMDLINE}"
+exec "$@"

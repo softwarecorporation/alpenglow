@@ -117,7 +117,11 @@ def observe(proc, work, arch, live):
                 raise RuntimeError("installed disk displays the installer")
             # A dinit process can be up well before Cage paints its first frame.
             # ARM ships foot unless the build supplies an Alpenglowed binary.
-            launcher = re.search(r"search\s+desktop\s+actions", text, re.I)
+            # OCR can miss the faint search placeholder. Require two distinct
+            # launcher commands in that case, not just a generic desktop label.
+            words = " ".join(text.lower().split())
+            launcher = ("search desktop actions" in words or "search for apps and commands" in words or
+                        ("switch room" in words and "search quicklinks" in words))
             prompt = arch == "aarch64" and re.search(r"/etc/dinit\.d\s*#", text, re.I)
             if not live and not (launcher or prompt):
                 ready_since = None

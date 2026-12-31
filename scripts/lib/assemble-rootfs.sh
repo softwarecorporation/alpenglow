@@ -9,7 +9,7 @@ SERIAL_TTY=ttyS0
 SHELL_SERVICE="shell-${SERIAL_TTY}"
 
 _assemble_qemu_mount_units() {
-  mkdir -p "${ROOTFS_DIR}/etc/dinit.d"
+  mkdir -p "${ROOTFS_DIR}/etc/dinit.d" "${ROOTFS_DIR}/usr/local/bin"
   cat > "${ROOTFS_DIR}/etc/dinit.d/${SHELL_SERVICE}" << SHELL
 type = process
 command = /bin/toybox getty -L -l /usr/local/bin/alpenglow-login 115200 ${SERIAL_TTY} vt100
@@ -27,11 +27,37 @@ restart = no
 MOUNT
     return
   fi
+  # Both inits attempt these mounts before dinit. Keep the ordering barrier,
+  # but use only shell builtins on the successful path and retry missing mounts.
   cat > "${ROOTFS_DIR}/etc/dinit.d/mount-filesystems" << 'MOUNT'
 type = scripted
-command = /bin/toybox sh -c "/bin/toybox mount -t proc proc /proc; /bin/toybox mount -t sysfs sysfs /sys; /bin/toybox mount -t devtmpfs devtmpfs /dev; /bin/toybox mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run"
+command = /usr/local/bin/mount-filesystems.sh
 restart = no
 MOUNT
+  cat > "${ROOTFS_DIR}/usr/local/bin/mount-filesystems.sh" << 'SCRIPT'
+#!/bin/sh
+set -eu
+[ -e /proc/self/mounts ] || /bin/toybox mount -t proc proc /proc
+sys=0 dev=0 run=0
+while read -r _ target _; do
+  case "$target" in
+    /sys) sys=1 ;;
+    /dev) dev=1 ;;
+    /run) run=1 ;;
+  esac
+done < /proc/self/mounts
+[ "$sys" = 1 ] || /bin/toybox mount -t sysfs sysfs /sys
+if [ "$dev" = 0 ]; then
+  /bin/toybox mount -t devtmpfs devtmpfs /dev
+  /bin/toybox mkdir -p /dev/shm
+  /bin/toybox mount -t tmpfs -o nosuid,nodev,noexec,mode=1777 tmpfs /dev/shm
+fi
+if [ "$run" = 0 ]; then
+  /bin/toybox mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 tmpfs /run
+  /bin/toybox mkdir -p -m 0700 /run/user/0
+fi
+SCRIPT
+  chmod 755 "${ROOTFS_DIR}/usr/local/bin/mount-filesystems.sh"
 }
 
 _assemble_minimal_toybox_networking() {
@@ -132,6 +158,17 @@ case "$1" in
 esac
 SCRIPT
   chmod 755 "${ROOTFS_DIR}/usr/share/udhcpc/default.script"
+
+  # zramctl calls these exact paths. After payloads and usrmerge, fill only
+  # missing names; ../../bin works with either a real /bin or /bin -> usr/bin.
+  if [ "${FAST:-0}" != 1 ] && [ -x "${ROOTFS_DIR}/usr/local/bin/alpenglow-zramctl-zig" ] &&
+     [ -x "${ROOTFS_DIR}/bin/busybox" ]; then
+    mkdir -p "${ROOTFS_DIR}/usr/sbin"
+    for tool in mkswap swapon; do
+      path="${ROOTFS_DIR}/usr/sbin/${tool}"
+      [ -e "${path}" ] || [ -L "${path}" ] || ln -s ../../bin/busybox "${path}"
+    done
+  fi
 
   mkdir -p "${ROOTFS_DIR}/root"
   mkdir -p "${ROOTFS_DIR}/lib/modules"
@@ -363,7 +400,10 @@ _assemble_lean_service_units() {
     mkdir -p "${ROOTFS_DIR}/${dir}"
   done
   # Edition kernel policy (editions.toml kernel_policy) and zram swap.
-  [ -f "${ROOTFS_DIR}/usr/local/bin/alpenglow-kernelctl" ] && cp "${BACKEND_DIR}/dinit/alpenglow-kernel-policy" "${d}/"
+  if [ -f "${ROOTFS_DIR}/usr/local/bin/alpenglow-kernelctl" ]; then
+    cp "${BACKEND_DIR}/dinit/alpenglow-kernel-policy" "${d}/"
+    printf 'depends-on = mount-filesystems\n' >> "${d}/alpenglow-kernel-policy"
+  fi
   [ -f "${ROOTFS_DIR}/usr/local/bin/alpenglow-zramctl-zig" ] && cp "${BACKEND_DIR}/dinit/alpenglow-zram" "${d}/"
   # The console waits for the /state attempt so the first-login password can
   # be kept there. Release images require state; dev boots may stay RAM-only.

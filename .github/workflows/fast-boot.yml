@@ -3,7 +3,11 @@ name: Fast x86 boot
 on:
   pull_request:
     paths:
+      - scripts/build-release.sh
+      - scripts/lib/assemble-rootfs.sh
+      - system/backends/appliance/kernel/alpenglow-qemu-minimal.config
       - system/backends/appliance/kernel/fast.config
+      - system/backends/appliance/kernel/virt.config
       - system/backends/appliance/scripts/build-kernel-fast.sh
       - .github/workflows/fast-boot.yml
 

@@ -42,8 +42,6 @@ BUILD_ONLY="${BUILD_ONLY:-0}"
 if [ "${INITRAMFS:-}" = "" ]; then
   if [ "${ARCH}" = aarch64 ]; then
     INITRAMFS="${OUT_DIR}/initramfs.cpio.gz"
-  elif [ "${BUILD_PROFILE}" = "desktop" ]; then
-    INITRAMFS="${OUT_DIR}/initramfs.cpio.zst"
   elif command -v lz4 >/dev/null 2>&1; then
     INITRAMFS="${OUT_DIR}/initramfs.cpio.lz4"
   else
@@ -51,14 +49,15 @@ if [ "${INITRAMFS:-}" = "" ]; then
   fi
 fi
 MEMORY_MB="${MEMORY_MB:-2048}"
-QEMU_MACHINE="${QEMU_MACHINE:-q35}"
+# Direct kernel boots have no SATA disks. Probing empty ports delays /init.
+QEMU_MACHINE="${QEMU_MACHINE:-q35,sata=off}"
 QEMU_CPU="${QEMU_CPU:-}"
 # Auto-detect acceleration: prefer KVM, then HVF (macOS), fall back TCG
 ACCEL="${ACCEL:-}"
 if [ -z "$ACCEL" ] && [ "${ARCH}" = x86_64 ]; then
   if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
     ACCEL=kvm
-  elif timeout 2 qemu-system-x86_64 -machine ${QEMU_MACHINE},accel=hvf -M none </dev/null >/dev/null 2>&1; then
+  elif qemu-system-x86_64 -accel help 2>/dev/null | grep -qx hvf; then
     ACCEL=hvf
   else
     ACCEL=tcg

@@ -43,7 +43,7 @@ if [ "${FAST}" = "1" ]; then
     [ ! -e "${bin}/${name}" ] && [ ! -L "${bin}/${name}" ] || problem "fast must not ship ${name}"
   done
   # Zero overhead: nothing optional may start.
-  for svc in dropbear chronyd dnsmasq networking state-mount; do
+  for svc in dropbear chronyd dnsmasq networking state-mount alpenglow-zram; do
     boot_has "${svc}" && problem "fast must not start ${svc}"
   done
 else
@@ -52,6 +52,11 @@ else
   for name in ${applets}; do
     [ -L "${bin}/${name}" ] && [ "$(readlink "${bin}/${name}")" = alpenglow-ctl ] && [ -x "${bin}/${name}" ] ||
       problem "${name} must be a relative link to executable alpenglow-ctl"
+  done
+  # zramctl does not search PATH. Resolve provider links inside the staged root.
+  . "${ROOT_DIR}/scripts/lib/assemble-rootfs.sh"
+  for tool in mkswap swapon; do
+    ROOTFS_DIR="${ROOTFS}" _native_executable "/usr/sbin/${tool}" || problem "zram requires executable /usr/sbin/${tool}"
   done
   for pair in dropbear:dropbear chrony:chronyd dnsmasq:dnsmasq; do
     pkg="${pair%%:*}"
@@ -69,6 +74,7 @@ else
   if [ "${KERNEL_POLICY}" != "none" ]; then
     [ -f "${ROOTFS}/etc/alpenglow/kernel-policy.json" ] || problem "kernel policy ${KERNEL_POLICY} not shipped"
     boot_has alpenglow-kernel-policy || problem "kernel policy is never applied"
+    boot_has alpenglow-zram || problem "alpenglow-zram is not started at boot"
   fi
 fi
 

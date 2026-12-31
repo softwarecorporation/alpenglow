@@ -102,7 +102,7 @@ if [ ! -s "${LIMINE_DIR}/BOOTAA64.EFI" ] || [ ! -s "${LIMINE_DIR}/limine-uefi-cd
 fi
 file -b "${LIMINE_DIR}/BOOTAA64.EFI" | grep -Eqi 'PE32.*(aarch64|arm64)'
 cat > "${BOOT_CONFIG}" <<EOF
-timeout: 3
+timeout: 1
 verbose: no
 
 /Alpenglow ${EDITION}
@@ -164,7 +164,7 @@ rm -rf "${LIVE_ROOT}"
 LIVE_ROOT=""
 
 cat > "${LIVE_CONFIG}" <<'EOF'
-timeout: 3
+timeout: 1
 verbose: no
 
 /Alpenglow live installer

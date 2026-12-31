@@ -5,7 +5,7 @@ root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "${tmp}"' EXIT INT TERM
 mkdir -p "${tmp}/scripts/lib" "${tmp}/build/native/rootfs/bin" "${tmp}/build/release/limine" "${tmp}/bin"
-sed "s|/tmp/limine.conf|${tmp}/limine.conf|g" "${root}/scripts/build-release.sh" > "${tmp}/scripts/build-release.sh"
+cp "${root}/scripts/build-release.sh" "${tmp}/scripts/"
 cp "${root}/scripts/check-release-architecture.py" "${tmp}/scripts/"
 cp "${root}/scripts/lib/initramfs-codec-identity.sh" "${tmp}/scripts/lib/"
 cp "${root}/scripts/edition-resolve.sh" "${tmp}/scripts/"
@@ -126,4 +126,16 @@ if PATH="${tmp}/bin:${PATH}" TEST_LIMINE_FAIL=1 TEST_FSTYPE=vfat ALPENGLOW_REQUI
   exit 1
 fi
 grep -q 'failed to install the Limine BIOS bootloader' "${tmp}/vfat-output"
+config="${tmp}/build/release/limine.conf"
+grep -Fxq '  module_path: boot():/boot/initramfs.cpio.lz4' "${config}"
+if PATH="${tmp}/bin:${PATH}" TEST_LIMINE_FAIL=1 TEST_FSTYPE=vfat ALPENGLOW_EDITION=fast sh "${tmp}/scripts/build-release.sh" >"${tmp}/fast-output" 2>&1; then
+  echo 'expected bootloader failure on Fast' >&2
+  exit 1
+fi
+grep -q 'failed to install the Limine BIOS bootloader' "${tmp}/fast-output"
+grep -Fxq '  path: boot():/boot/vmlinuz' "${config}"
+if grep -q 'module_path:' "${config}"; then
+  echo 'Fast supplies its embedded initramfs twice' >&2
+  exit 1
+fi
 echo 'release loop allocation failure stops before formatting'
