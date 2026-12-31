@@ -134,7 +134,7 @@ jobs:
           set -euo pipefail
           bench=(python3 scripts/bench-kernel.py build/release/vmlinuz build/release/initramfs.cpio.lz4)
           if [ -c /dev/kvm ] && [ "$(stat -c %G /dev/kvm)" = kvm ]; then
-            sudo -n -u "$USER" -g kvm env PATH="$PATH" "${bench[@]}" --accel kvm
+            sudo -n runuser -u "$USER" -g kvm -- env PATH="$PATH" "${bench[@]}" --accel kvm
           else
             "${bench[@]}" --accel tcg
           fi | tee evidence/kernel-timings.log
