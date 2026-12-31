@@ -13,7 +13,7 @@ fi
 ACCEL="${ACCEL:-tcg}"
 MEMORY_MB="${MEMORY_MB:-2048}"
 SMP="${SMP:-2}"
-MACHINE="${MACHINE:-q35}"
+MACHINE="${MACHINE:-q35,sata=off}"
 CPU="${CPU:-}"
 
 fail() { echo "bench: $1" >&2; exit 1; }
@@ -42,7 +42,7 @@ TOTAL_MS="$(python3 "${ROOT_DIR}/scripts/lib/time-qemu-login.py" "$OUTFILE" qemu
   -boot order=n \
   -device e1000,romfile=,netdev=net0 -netdev user,id=net0 \
   -kernel "${KERNEL}" \
-  -append "quiet console=ttyS0,115200 init=/init")"
+  -append "quiet console=ttyS0,115200 alpenglow.live=1 init=/init")"
 
 # Check which boot markers were reached.
 has_marker() { grep -q "$1" "${OUTFILE}" 2>/dev/null; }

@@ -98,7 +98,8 @@ qemu_boot_x86_64() {
     KERNEL_CMDLINE="quiet console=ttyS0 init=/init"
   fi
 
-  set -- -kernel "${KERNEL_IMAGE}" -append "${KERNEL_CMDLINE}"
+  # These VMs have no state disk, even when booting a release archive.
+  set -- -kernel "${KERNEL_IMAGE}" -append "${KERNEL_CMDLINE} alpenglow.live=1"
   if [ "${KERNEL_IMAGE}" != "${OUT_DIR}/vmlinuz" ] || ! qemu_initramfs_embedded "${OUT_DIR}" "${INITRAMFS}"; then
     set -- "$@" -initrd "${INITRAMFS}"
   fi

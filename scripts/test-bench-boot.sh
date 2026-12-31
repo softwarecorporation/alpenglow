@@ -76,9 +76,11 @@ done
 touch -t 200101010000 "${TMP_DIR}/build/native/.kernel-fast.ok" "${TMP_DIR}/build/native/initramfs.cpio.lz4"
 expect_ok bench-boot.sh success tcg
 grep -Fqx "${TMP_DIR}/build/native/initramfs.cpio.gz" "${TMP_DIR}/args" || fail 'new kernel lost its current initramfs'
+grep -qx 'q35,sata=off,accel=tcg' "${TMP_DIR}/args" || fail 'diskless boot probed empty SATA ports'
+grep -Fq 'alpenglow.live=1' "${TMP_DIR}/args" || fail 'diskless benchmark requires state'
 touch "${TMP_DIR}/build/native/initramfs.cpio.lz4" "${TMP_DIR}/build/native/vmlinuz" "${TMP_DIR}/build/native/.kernel-fast.ok"
-FAST=1 expect_ok bench-boot.sh success tcg
-grep -qx 'q35,accel=tcg' "${TMP_DIR}/args" || fail 'Fast changed the requested accelerator'
+(FAST=1 MACHINE=q35 expect_ok bench-boot.sh success tcg)
+grep -qx 'q35,accel=tcg' "${TMP_DIR}/args" || fail 'Fast changed the requested machine or accelerator'
 if grep -qx -- '-initrd' "${TMP_DIR}/args"; then fail 'Fast loaded the embedded initramfs twice'; fi
 
 # The standalone launcher must boot the same files as the benchmark.
@@ -87,6 +89,8 @@ standalone() {
     QEMU_HEADLESS=1 sh "${ROOT_DIR}/system/backends/appliance/scripts/qemu.sh" "${TMP_DIR}/build/native" >/dev/null
 }
 standalone
+grep -qx 'q35,sata=off,accel=tcg' "${TMP_DIR}/args" || fail 'launcher probed empty SATA ports'
+grep -Fq 'alpenglow.live=1' "${TMP_DIR}/args" || fail 'diskless launcher requires state'
 if grep -qx -- '-initrd' "${TMP_DIR}/args"; then fail 'launcher loaded Fast twice'; fi
 rm "${TMP_DIR}/build/native/.kernel-fast.ok" "${TMP_DIR}/build/native/initramfs.cpio.gz"
 standalone

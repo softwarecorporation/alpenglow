@@ -107,6 +107,27 @@ Public SKUs: `fast` (zero-overhead: FAST kernel, Zig init, no `/state` compressi
 
 ## Performance
 
+### Diskless x86_64 startup and timers
+
+Potato reached the serial login prompt in **365 ms** without an unused SATA controller, down from 697 ms. This is a direct kernel boot. ISO and disk boots still use their storage controllers and include bootloader time.
+
+The [2026-12-31 run](https://github.com/softwarecorporation/alpenglow/actions/runs/52938896083) used Linux 7.4, QEMU 10.2.1 with KVM, four virtual CPUs, and 1 GiB of RAM. Each row compares two settings on the same kernel and RAM root. Values are medians and ranges across five interleaved boots per setting.
+
+| Measurement | Control | With the change |
+|---|---:|---:|
+| Launch to login, empty SATA ports vs. no controller | 697 ms (659–727) | 365 ms (338–382) |
+| Secondary CPU startup, KVM clock off vs. on | 184 ms (183–186) | 5.1 ms (5.0–9.0) |
+| Four CPU workers, two vs. four CPUs online | 131 ms (131–133) | 67.5 ms (66.9–68.1) |
+| Idle local timer interrupts per second | 2,000.03 (2,000.03–2,000.04) | 13.4 (12.4–15.4) |
+| Elapsed time for a 100 µs sleep | 1,000 µs (999.8–1,000) | 164 µs (163–165) |
+| 95th percentile lateness at 120 Hz | 954 µs (945–963) | 98 µs (93–135) |
+
+The last three rows compare periodic, low-resolution timers with tickless idle and high-resolution timers on two CPUs. They measure interrupts and wakeups, not game frame rates. The times for 50 shell launches overlapped. These gains do not multiply.
+
+To repeat the comparison on a Linux host with KVM, build Potato and run `python3 scripts/bench-kernel.py build/native/vmlinuz build/native/initramfs.cpio.lz4 --accel kvm`. The probe runs from a separate archive in memory and leaves both build files unchanged.
+
+### Earlier software emulation results
+
 `fast` vs `potato` measured 2026-10-28 (x86_64 kernels, QEMU TCG on an arm64 Mac, `scripts/bench-boot.sh`, n=12): `fast` median **2590 ms** to login, 5891072 B kernel with embedded initramfs, 37 MB used at login; `potato` median **3335 ms**, 9528320 B, 42 MB. Details and `/state` compression/snapshot costs: [docs/editions-and-roles.md](docs/editions-and-roles.md).
 
 Public SKUs measured 2026-08-26 on a Cloud Agent (Linux 6.12.94+ x86_64, QEMU 8.2.2 **TCG**; nested KVM serial was empty and discarded). Full table: [docs/editions-and-roles.md](docs/editions-and-roles.md).

@@ -49,7 +49,8 @@ if [ "${INITRAMFS:-}" = "" ]; then
   fi
 fi
 MEMORY_MB="${MEMORY_MB:-2048}"
-QEMU_MACHINE="${QEMU_MACHINE:-q35}"
+# Direct kernel boots have no SATA disks. Probing empty ports delays /init.
+QEMU_MACHINE="${QEMU_MACHINE:-q35,sata=off}"
 QEMU_CPU="${QEMU_CPU:-}"
 # Auto-detect acceleration: prefer KVM, then HVF (macOS), fall back TCG
 ACCEL="${ACCEL:-}"
