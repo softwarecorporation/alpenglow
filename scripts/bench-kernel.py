@@ -18,10 +18,10 @@ scripts = Path(__file__).resolve().parent
 acceptance = runpy.run_path(str(scripts / "test-release-image-acceptance.py"))
 
 
-def measure(args, work, flags):
+def measure(args, work, flags, machine):
     serial = work / "serial.sock"
     serial.unlink(missing_ok=True)
-    command = ["qemu-system-x86_64", "-machine", "q35", "-accel", args.accel,
+    command = ["qemu-system-x86_64", "-machine", machine, "-accel", args.accel,
                "-cpu", "host" if args.accel == "kvm" else "max", "-smp", "4",
                "-m", "4096" if args.graphics else "1024", "-nic", "none", "-no-reboot",
                "-nodefaults", "-display", "none", "-monitor", "none",
@@ -41,7 +41,7 @@ def measure(args, work, flags):
         if args.graphics:
             console.command("for i in $(/bin/busybox seq 1 60); do test -S /run/user/770/wayland-0 "
                             "&& break; sleep 1; done; test -S /run/user/770/wayland-0", "Wayland")
-        console.send("dmesg | grep -E 'smp: |Run /init|Unpacking initramfs|Freeing initrd'; "
+        console.send("dmesg | grep -E 'smp: |Run /init|Unpacking initramfs|Freeing initrd|ata[0-9]+: SATA'; "
                      "cat /sys/devices/system/clocksource/clocksource0/available_clocksource; "
                      "/kernel-probe && echo PROBE-OK || echo PROBE-FAILED")
         result = console.expect(rb"\nPROBE-OK\r?\n", "kernel probe", reject=rb"\nPROBE-FAILED")
@@ -51,6 +51,8 @@ def measure(args, work, flags):
         expect_clock = args.accel == "kvm" and flags not in ("nopv", "no-kvmclock")
         if (b"kvm-clock" in result) != expect_clock:
             raise RuntimeError("unexpected KVM clock availability for " + (flags or "default"))
+        if (b"ata1: SATA" in result) != (machine == "q35"):
+            raise RuntimeError("unexpected SATA controller for " + machine)
 
         # These are guest intervals. Initramfs decompression and driver startup overlap.
         def stamp(marker):
@@ -76,9 +78,11 @@ def main():
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="tcg")
     parser.add_argument("--graphics", action="store_true", help="boot the Wayland session")
     args = parser.parse_args()
-    modes = ["maxcpus=2 nohz=off highres=off", "maxcpus=2", ""]
+    controls = ["maxcpus=2 nohz=off highres=off", "maxcpus=2 nohz=off", "maxcpus=2", ""]
     if args.accel == "kvm":
-        modes.extend(["nopv", "no-kvmclock"])
+        controls.extend(["nopv", "no-kvmclock"])
+    # Only the diskless VM can omit the controller. ISO boots still need it.
+    modes = [(flags, "q35") for flags in controls] + [("", "q35,sata=off")]
     results = {mode: [] for mode in modes}
     print(subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0], args.accel)
     print("Host CPUs:", os.cpu_count(), "load average:", os.getloadavg())
@@ -93,13 +97,15 @@ def main():
             shutil.copyfileobj(source, output)
         for trial in range(5):
             for mode in modes:
-                sample = measure(args, work, mode)
+                flags, machine = mode
+                print(f"Booting {machine} {flags or 'default'}, trial {trial + 1}", flush=True)
+                sample = measure(args, work, flags, machine)
                 results[mode].append(sample)
-                print(json.dumps({"trial": trial + 1, "mode": mode or "default", **sample}), flush=True)
+                print(json.dumps({"trial": trial + 1, "mode": flags or "default", "machine": machine, **sample}), flush=True)
             modes = modes[1:] + modes[:1]
 
-    for mode, samples in results.items():
-        print(mode or "default", "median [min, max]")
+    for (flags, machine), samples in results.items():
+        print(machine, flags or "default", "median [min, max]")
         for metric in samples[0]:
             values = [s[metric] for s in samples]
             print(f"  {metric}: {statistics.median(values)} [{min(values)}, {max(values)}]")

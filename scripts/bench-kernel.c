@@ -72,6 +72,18 @@ int main(void)
     }
     qsort(elapsed, 501, sizeof(*elapsed), compare);
 
+    // Wake on a 120 Hz schedule. These are timer deadlines, not rendered frames.
+    int64_t late[120];
+    start = now_ns();
+    for (int i = 0; i < 120; i++) {
+        int64_t deadline = start + (i + 1) * 1000000000LL / 120;
+        struct timespec target = {.tv_sec = deadline / 1000000000, .tv_nsec = deadline % 1000000000};
+        CHECK(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, NULL) == 0);
+        late[i] = now_ns() - deadline;
+        CHECK(late[i] >= 0);
+    }
+    qsort(late, 120, sizeof(*late), compare);
+
     // Include program startup and reading system files, not just CPU throughput.
     start = now_ns();
     for (int i = 0; i < 50; i++) {
@@ -107,8 +119,9 @@ int main(void)
     }
     double work_ms = (now_ns() - start) / 1e6;
     printf("kernel-bench {\"cpus\":%ld,\"resolution_ns\":%ld,\"local_timers_s\":%.2f,"
-           "\"sleep100_us\":%.2f,\"sleep100_p95_us\":%.2f,\"shell50_ms\":%.2f,\"four_workers_ms\":%.2f}\n",
+           "\"sleep100_us\":%.2f,\"sleep100_p95_us\":%.2f,\"late120hz_p95_us\":%.2f,"
+           "\"shell50_ms\":%.2f,\"four_workers_ms\":%.2f}\n",
            cpus, resolution.tv_nsec, interrupts * 1e9 / idle, elapsed[250] / 1e3,
-           elapsed[475] / 1e3, shell_ms, work_ms);
+           elapsed[475] / 1e3, late[113] / 1e3, shell_ms, work_ms);
     return 0;
 }

@@ -75,9 +75,12 @@ class Console:
         self.send(password)
         self.expect(rb"retype password:", "password confirmation")
         self.send(password)
-        self.expect(rb"password:", "password authentication")
+        self.expect(rb"password:", "password authentication", reject=rb"passwords do not match|new password:")
         self.send(password)
-        self.expect(rb"(?:^|\n)[^\r\n]*[#$] $", "authenticated root shell")
+        # dinit can write another status on the same line as the prompt. Prove
+        # that the shell accepted a command, not that the prompt was last.
+        self.expect(rb"(?:^|\n)[^\r\n]*[#$] ", "root prompt", reject=rb"login incorrect|login timed out")
+        self.command('test "$(id -u)" = 0', "authenticated root shell")
         return password
 
     def command(self, command, stage, timeout=90):
