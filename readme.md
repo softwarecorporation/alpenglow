@@ -107,24 +107,28 @@ Public SKUs: `fast` (zero-overhead: FAST kernel, Zig init, no `/state` compressi
 
 ## Performance
 
-### Diskless x86_64 startup and timers
+### x86_64 startup and responsiveness
 
-Potato reached the serial login prompt in **365 ms** without an unused SATA controller, down from 697 ms. This is a direct kernel boot. ISO and disk boots still use their storage controllers and include bootloader time.
+The Potato disk reached the serial login prompt in **2.10 seconds**, down from 6.54 seconds in v0.1.960. Four seconds of the difference come from shortening the Limine menu. A direct kernel boot skips that menu and the state disk.
 
-The [2026-12-31 run](https://github.com/softwarecorporation/alpenglow/actions/runs/52938896083) used Linux 7.4, QEMU 10.2.1 with KVM, four virtual CPUs, and 1 GiB of RAM. Each row compares two settings on the same kernel and RAM root. Values are medians and ranges across five interleaved boots per setting.
+The [2026-12-31 comparison](https://github.com/softwarecorporation/alpenglow/actions/runs/52953454821) used Linux 7.4, QEMU 10.2.1 with KVM, four virtual CPUs and 1 GiB of RAM. Values are medians with ranges across five interleaved boots per setting. The first row compares complete disks. The remaining rows isolate one change at a time on the same kernel and RAM root.
 
 | Measurement | Control | With the change |
 |---|---:|---:|
-| Launch to login, empty SATA ports vs. no controller | 697 ms (659–727) | 365 ms (338–382) |
-| Secondary CPU startup, KVM clock off vs. on | 184 ms (183–186) | 5.1 ms (5.0–9.0) |
-| Four CPU workers, two vs. four CPUs online | 131 ms (131–133) | 67.5 ms (66.9–68.1) |
-| Idle local timer interrupts per second | 2,000.03 (2,000.03–2,000.04) | 13.4 (12.4–15.4) |
-| Elapsed time for a 100 µs sleep | 1,000 µs (999.8–1,000) | 164 µs (163–165) |
-| 95th percentile lateness at 120 Hz | 954 µs (945–963) | 98 µs (93–135) |
+| SeaBIOS disk boot to login, v0.1.960 vs. candidate | 6.54 s (6.51–6.58) | 2.10 s (2.07–2.24) |
+| Direct boot, empty SATA ports vs. no controller | 614 ms (600–678) | 280 ms (271–298) |
+| Direct boot without SATA, scan all PCI buses vs. bus 0 | 280 ms (271–298) | 142 ms (133–212) |
+| Secondary CPU startup, KVM clock off vs. on | 183 ms (182–197) | 5.1 ms (4.1–11.1) |
+| Four CPU workers, two vs. four CPUs online | 113 ms (112–115) | 58 ms (56–58) |
+| Idle timer interrupts per second, periodic vs. tickless, two CPUs | 2,000 (2,000–2,000) | 13 (12–13.6) |
+| 120 Hz wake lateness at p95 under load, low vs. high resolution, two CPUs | 1,000 µs (872–1,002) | 68 µs (68–69) |
+| 4,000 cross-CPU socket round trips under load, lazy vs. full preemption | 7.90 s (7.74–7.91) | 283 ms (280–327) |
 
-The last three rows compare periodic, low-resolution timers with tickless idle and high-resolution timers on two CPUs. They measure interrupts and wakeups, not game frame rates. The times for 50 shell launches overlapped. These gains do not multiply.
+Only the diskless QEMU launchers skip empty SATA ports and absent PCI buses. Disk and ISO images retain hardware discovery. The kernel defaults to full preemption on x86_64. Append `preempt=lazy` to compare the previous policy.
 
-To repeat the comparison on a Linux host with KVM, build Potato and run `python3 scripts/bench-kernel.py build/native/vmlinuz build/native/initramfs.cpio.lz4 --accel kvm`. The probe runs from a separate archive in memory and leaves both build files unchanged.
+The socket test checks every reply with a competing worker on each CPU. Without competition, the two policies took about 60 ms each. Shell launch times also overlapped. These are workload-specific results, not game frame rates or a multiplier for the whole OS.
+
+To repeat the comparison on a Linux host with KVM, build Potato and run `python3 scripts/bench-kernel.py build/native/vmlinuz build/native/initramfs.cpio.lz4 --accel kvm`. The probe runs from a separate archive in memory. Add `--reference OLD_KERNEL OLD_INITRD` for the earlier release and `--disks NEW_RAW_DISK OLD_RAW_DISK` to time disk boots with disposable overlays.
 
 ### Earlier software emulation results
 

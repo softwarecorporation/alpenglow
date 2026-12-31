@@ -78,10 +78,12 @@ expect_ok bench-boot.sh success tcg
 grep -Fqx "${TMP_DIR}/build/native/initramfs.cpio.gz" "${TMP_DIR}/args" || fail 'new kernel lost its current initramfs'
 grep -qx 'q35,sata=off,accel=tcg' "${TMP_DIR}/args" || fail 'diskless boot probed empty SATA ports'
 grep -Fq 'alpenglow.live=1' "${TMP_DIR}/args" || fail 'diskless benchmark requires state'
+grep -Fq 'pci=lastbus=0' "${TMP_DIR}/args" || fail 'single-bus benchmark probed absent PCI buses'
 grep -q '^virtio-net-pci,' "${TMP_DIR}/args" || fail 'benchmark NIC lacks a built-in driver'
 touch "${TMP_DIR}/build/native/initramfs.cpio.lz4" "${TMP_DIR}/build/native/vmlinuz" "${TMP_DIR}/build/native/.kernel-fast.ok"
 (FAST=1 MACHINE=q35 expect_ok bench-boot.sh success tcg)
 grep -qx 'q35,accel=tcg' "${TMP_DIR}/args" || fail 'Fast changed the requested machine or accelerator'
+if grep -Fq 'pci=lastbus' "${TMP_DIR}/args"; then fail 'custom machine lost PCI discovery'; fi
 if grep -qx -- '-initrd' "${TMP_DIR}/args"; then fail 'Fast loaded the embedded initramfs twice'; fi
 
 # The standalone launcher must boot the same files as the benchmark.
@@ -92,7 +94,10 @@ standalone() {
 standalone
 grep -qx 'q35,sata=off,accel=tcg' "${TMP_DIR}/args" || fail 'launcher probed empty SATA ports'
 grep -Fq 'alpenglow.live=1' "${TMP_DIR}/args" || fail 'diskless launcher requires state'
+grep -Fq 'pci=lastbus=0' "${TMP_DIR}/args" || fail 'single-bus launcher probed absent PCI buses'
 if grep -qx -- '-initrd' "${TMP_DIR}/args"; then fail 'launcher loaded Fast twice'; fi
+KERNEL_CMDLINE='console=ttyS0 pci=lastbus=3' standalone
+grep -Fxq 'console=ttyS0 pci=lastbus=3' "${TMP_DIR}/args" || fail 'launcher changed custom kernel arguments'
 rm "${TMP_DIR}/build/native/.kernel-fast.ok" "${TMP_DIR}/build/native/initramfs.cpio.gz"
 QEMU_ACCEL=kvm standalone
 grep -qx 'host' "${TMP_DIR}/args" || fail 'standalone KVM boot hid host CPU features'

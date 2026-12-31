@@ -26,6 +26,16 @@ qemu_initramfs_embedded() {
   return 1
 }
 
+qemu_diskless_cmdline() {
+  # This fixed machine has only bus 0. Never limit discovery on other
+  # topologies or on media that can also boot real hardware.
+  if [ "$1" = q35,sata=off ]; then
+    printf '%s alpenglow.live=1 pci=lastbus=0\n' "$2"
+  else
+    printf '%s alpenglow.live=1\n' "$2"
+  fi
+}
+
 qemu_ovmf_code() {
   for p in /usr/share/OVMF/OVMF_CODE.fd /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/local/share/qemu/edk2-x86_64-code.fd /opt/homebrew/share/qemu/edk2-x86_64-code.fd /opt/homebrew/Cellar/qemu/*/share/qemu/edk2-x86_64-code.fd; do
     [ -f "$p" ] && { printf '%s\n' "$p"; return 0; }
@@ -93,7 +103,7 @@ qemu_boot_x86_64() {
   fi
 
   # These VMs have no state disk, even when booting a release archive.
-  set -- -kernel "${KERNEL_IMAGE}" -append "${KERNEL_CMDLINE} alpenglow.live=1" \
+  set -- -kernel "${KERNEL_IMAGE}" -append "$(qemu_diskless_cmdline "$QEMU_MACHINE" "$KERNEL_CMDLINE")" \
     -boot order=n -device virtio-net-pci,romfile=,netdev=net0 -netdev user,id=net0
   if [ "${ACCEL}" = kvm ]; then QEMU_CPU="${QEMU_CPU:-host}"; fi
   if [ -n "${QEMU_CPU}" ]; then set -- "$@" -cpu "${QEMU_CPU}"; fi

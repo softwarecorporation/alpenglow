@@ -42,7 +42,7 @@ TOTAL_MS="$(python3 "${ROOT_DIR}/scripts/lib/time-qemu-login.py" "$OUTFILE" qemu
   -boot order=n \
   -device virtio-net-pci,romfile=,netdev=net0 -netdev user,id=net0 \
   -kernel "${KERNEL}" \
-  -append "quiet console=ttyS0,115200 alpenglow.live=1 init=/init")"
+  -append "$(qemu_diskless_cmdline "$MACHINE" 'quiet console=ttyS0,115200 init=/init')")"
 
 # Check which boot markers were reached.
 has_marker() { grep -q "$1" "${OUTFILE}" 2>/dev/null; }

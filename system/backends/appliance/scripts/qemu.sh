@@ -15,7 +15,8 @@ ACCEL="${QEMU_ACCEL:-${ACCEL:-tcg}}"
 HEADLESS="${QEMU_HEADLESS:-${HEADLESS:-0}}"
 EFI="${QEMU_EFI:-${EFI:-0}}"
 VNC="${QEMU_VNC:-}"
-KERNEL_CMDLINE="${KERNEL_CMDLINE:-quiet console=ttyS0,115200 alpenglow.live=1 init=/init}"
+MACHINE=q35,sata=off
+KERNEL_CMDLINE="${KERNEL_CMDLINE:-$(qemu_diskless_cmdline "$MACHINE" 'quiet console=ttyS0,115200 init=/init')}"
 
 if [ -z "${MEMORY_MB}" ]; then
   echo "ERROR: MEMORY_MB must not be empty." >&2; exit 1
@@ -57,7 +58,7 @@ command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "missing qemu-system-x86
 [ -f "${KERNEL}" ] || { echo "missing kernel: ${KERNEL}"; exit 1; }
 [ -f "${INITRAMFS}" ] || { echo "missing initramfs: ${INITRAMFS}"; exit 1; }
 
-set -- qemu-system-x86_64 -machine "q35,sata=off,accel=${ACCEL}" -m "${MEMORY_MB}" -smp 2 -no-reboot \
+set -- qemu-system-x86_64 -machine "${MACHINE},accel=${ACCEL}" -m "${MEMORY_MB}" -smp 2 -no-reboot \
   -device virtio-net-pci,romfile=,netdev=net0 -netdev user,id=net0
 if [ "${ACCEL}" = kvm ]; then QEMU_CPU="${QEMU_CPU:-host}"; fi
 if [ -n "${QEMU_CPU:-}" ]; then set -- "$@" -cpu "${QEMU_CPU}"; fi
