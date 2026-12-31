@@ -60,13 +60,15 @@ def measure(args, work, mode, machine):
         if "initcall_debug" in flags.split():
             # Keep tracing out of timed boots. Select kernel events in the guest
             # so a large log cannot truncate the serial buffer or expose a login.
-            console.send("dmesg | grep -E 'initcall .* after [0-9]{4,} usecs|APIC timer|calibrat|"
-                         "smp: |raid6: |Unpacking initramfs|Freeing initrd|Run /init'; echo TRACE-END")
+            console.send("dmesg | grep -E 'initcall .* after [0-9]{4,} usecs|initcall pci_subsys_init|"
+                         "PCI: ECAM|APIC timer|calibrat|smp: |raid6: |Unpacking initramfs|Freeing initrd|Run /init'; "
+                         "for dev in /sys/bus/pci/devices/*; do echo PCI ${dev##*/} $(cat $dev/vendor $dev/device); done; "
+                         "echo TRACE-END")
             trace = console.expect(rb"\nTRACE-END\r?\n", "startup profile")
             for line in trace.splitlines():
-                if re.match(rb"^\[\s*[0-9]+\.[0-9]+\] ", line):
+                if re.match(rb"^\[\s*[0-9]+\.[0-9]+\] |^PCI 0000:", line):
                     print(line.decode(errors="replace"))
-            return
+            return sorted(re.findall(rb"^PCI 0000:[^\r\n]+", trace, re.M))
         if args.graphics:
             console.command("for i in $(/bin/busybox seq 1 60); do test -S /run/user/770/wayland-0 "
                             "&& break; sleep 1; done; test -S /run/user/770/wayland-0", "Wayland")
@@ -166,7 +168,7 @@ def main():
         controls.append("reference")
         archives["reference.cpio"] = args.reference[1]
     # Only the diskless VM can omit the controller. ISO boots still need it.
-    modes = [(flags, "q35") for flags in controls] + [("", "q35,sata=off")]
+    modes = [(flags, "q35") for flags in controls] + [("", "q35,sata=off"), ("pci=lastbus=0", "q35,sata=off")]
     if args.accel == "kvm":
         modes.extend([("cpuidle_haltpoll.force=1", "q35,sata=off"), ("preempt=full", "q35,sata=off")])
     if args.disks:
@@ -195,8 +197,12 @@ def main():
                 results[mode].append(sample)
                 print(json.dumps({"trial": trial + 1, "mode": flags or "default", "machine": machine, **sample}), flush=True)
             modes = modes[1:] + modes[:1]
-        print("Separate untimed boot: slow initcalls and calibration", flush=True)
-        measure(args, work, "initcall_debug log_buf_len=1M apic=verbose", "q35,sata=off")
+        profile = "initcall_debug log_buf_len=1M apic=verbose"
+        print("Separate untimed boots: slow initcalls and PCI devices", flush=True)
+        devices = measure(args, work, profile, "q35,sata=off")
+        print("Without legacy peer bridge probes on this single-bus VM", flush=True)
+        if not devices or devices != measure(args, work, profile + " pci=lastbus=0", "q35,sata=off"):
+            raise RuntimeError("PCI enumeration differs between boot profiles")
 
     for (flags, machine), samples in results.items():
         print(machine, flags or "default", "median [min, max]")
