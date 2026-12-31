@@ -1,6 +1,7 @@
 // Guest probe for bench-kernel.py. Never installed on the release image.
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,18 +52,63 @@ static int compare(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+static void pin(int cpu)
+{
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(cpu, &mask);
+    CHECK(sched_setaffinity(0, sizeof(mask), &mask) == 0 && sched_getcpu() == cpu);
+}
+
+// A local client and service exchange a sequence number in both directions.
+static double roundtrips(int service_cpu)
+{
+    int pair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
+    pid_t service = fork();
+    CHECK(service >= 0);
+    if (!service) {
+        close(pair[0]);
+        if (service_cpu >= 0)
+            pin(service_cpu);
+        for (int i = 0; i < 4000; i++) {
+            int request;
+            CHECK(read(pair[1], &request, sizeof(request)) == sizeof(request) && request == i);
+            request++;
+            CHECK(write(pair[1], &request, sizeof(request)) == sizeof(request));
+        }
+        _exit(0);
+    }
+    close(pair[1]);
+    int64_t start = now_ns();
+    for (int i = 0; i < 4000; i++) {
+        int reply;
+        CHECK(write(pair[0], &i, sizeof(i)) == sizeof(i));
+        CHECK(read(pair[0], &reply, sizeof(reply)) == sizeof(reply) && reply == i + 1);
+    }
+    double elapsed_ms = (now_ns() - start) / 1e6;
+    close(pair[0]);
+    int status;
+    CHECK(waitpid(service, &status, 0) == service && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    return elapsed_ms;
+}
+
 int main(void)
 {
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     struct timespec resolution;
     CHECK(sleep(2) == 0);
-    CHECK(cpus > 0 && clock_getres(CLOCK_MONOTONIC, &resolution) == 0);
+    CHECK(cpus >= 2 && clock_getres(CLOCK_MONOTONIC, &resolution) == 0);
+    puts("IDLE-BEGIN");
+    fflush(stdout);
     long long before = local_timers();
     int64_t start = now_ns();
     CHECK(sleep(5) == 0);
     int64_t idle = now_ns() - start;
     long long interrupts = local_timers() - before;
     CHECK(idle >= 5000000000LL && interrupts > 0);
+    puts("IDLE-END");
+    fflush(stdout);
 
     // Measure elapsed sleep, including scheduler delay, not just clock resolution.
     struct timespec request = {.tv_nsec = 100000};
@@ -122,32 +168,7 @@ int main(void)
     }
     double work_ms = (now_ns() - start) / 1e6;
 
-    // A local client and service exchange a sequence number in both directions.
-    int pair[2];
-    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
-    pid_t service = fork();
-    CHECK(service >= 0);
-    if (!service) {
-        close(pair[0]);
-        for (int i = 0; i < 4000; i++) {
-            int request;
-            CHECK(read(pair[1], &request, sizeof(request)) == sizeof(request) && request == i);
-            request++;
-            CHECK(write(pair[1], &request, sizeof(request)) == sizeof(request));
-        }
-        _exit(0);
-    }
-    close(pair[1]);
-    start = now_ns();
-    for (int i = 0; i < 4000; i++) {
-        int reply;
-        CHECK(write(pair[0], &i, sizeof(i)) == sizeof(i));
-        CHECK(read(pair[0], &reply, sizeof(reply)) == sizeof(reply) && reply == i + 1);
-    }
-    double ipc_ms = (now_ns() - start) / 1e6;
-    close(pair[0]);
-    int status;
-    CHECK(waitpid(service, &status, 0) == service && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    double ipc_ms = roundtrips(-1);
 
     // /tmp is tmpfs. This measures metadata and syscall cost, not disk speed.
     char dir[] = "/tmp/bench.XXXXXX";
@@ -183,11 +204,19 @@ int main(void)
     for (size_t i = 0; i < length; i++)
         CHECK(data[i] == (unsigned char)(i * 29 + (i >> 12)));
     CHECK(munmap(data, length) == 0);
+
+    // Compare a local context switch with a cross-vCPU wakeup. Pin only the
+    // two test processes, after all the normal scheduler measurements.
+    pin(0);
+    double same_ms = roundtrips(0);
+    double cross_ms = roundtrips(1);
     printf("kernel-bench {\"cpus\":%ld,\"resolution_ns\":%ld,\"local_timers_s\":%.2f,"
            "\"sleep100_us\":%.2f,\"sleep100_p95_us\":%.2f,\"late120hz_p95_us\":%.2f,"
            "\"shell50_ms\":%.2f,\"four_workers_ms\":%.2f,\"ipc4000_ms\":%.2f,"
+           "\"ipc_same_ms\":%.2f,\"ipc_cross_ms\":%.2f,"
            "\"tmpfs1000_ms\":%.2f,\"swapped_kb\":%ld}\n",
            cpus, resolution.tv_nsec, interrupts * 1e9 / idle, elapsed[250] / 1e3,
-           elapsed[475] / 1e3, late[113] / 1e3, shell_ms, work_ms, ipc_ms, files_ms, swapped_kb);
+           elapsed[475] / 1e3, late[113] / 1e3, shell_ms, work_ms, ipc_ms, same_ms, cross_ms,
+           files_ms, swapped_kb);
     return 0;
 }

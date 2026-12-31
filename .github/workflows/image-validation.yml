@@ -138,7 +138,20 @@ jobs:
         run: |
           set -euo pipefail
           sh scripts/bench-boot.sh | tee evidence/diskless-boot.log
-          bench=(python3 scripts/bench-kernel.py build/release/vmlinuz build/release/initramfs.cpio.lz4)
+          # Boot the published two-CPU kernel and its own RAM root. Runtime
+          # flags on the candidate cannot reproduce a different kernel build.
+          mkdir -p build/reference
+          (
+            cd build/reference
+            curl -fsSL --retry 3 -o disk.zst https://github.com/softwarecorporation/alpenglow/releases/download/v0.1.960/alpenglow-v0.1.960-potato-x86_64.img.zst
+            echo 'b7916fb24ea9b81026dc45b15cdf1c1a75c571a502d7d6797aea07bd67af7ef9  disk.zst' | sha256sum -c -
+            zstd -dq --sparse disk.zst -o disk.img
+            first=$(sgdisk -i 1 disk.img | awk '/^First sector:/ {print $3}')
+            mcopy -i "disk.img@@$((first * 512))" ::/boot/vmlinuz ::/boot/initramfs.cpio.lz4 .
+            rm disk.img disk.zst
+          )
+          bench=(python3 scripts/bench-kernel.py build/release/vmlinuz build/release/initramfs.cpio.lz4
+                 --reference build/reference/vmlinuz build/reference/initramfs.cpio.lz4)
           if [ -c /dev/kvm ] && [ "$(stat -c %G /dev/kvm)" = kvm ]; then
             sudo -n runuser -u "$USER" -g kvm -- env PATH="$PATH" "${bench[@]}" --accel kvm
           else

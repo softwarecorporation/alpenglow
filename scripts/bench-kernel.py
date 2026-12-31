@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare timers and CPU limits using one x86 kernel and one RAM root, offline."""
+"""Compare x86 boot and runtime settings offline, optionally against a released pair."""
 
 import argparse
 import json
@@ -18,7 +18,16 @@ scripts = Path(__file__).resolve().parent
 acceptance = runpy.run_path(str(scripts / "test-release-image-acceptance.py"))
 
 
-def measure(args, work, flags, machine):
+def host_ticks(pid):
+    # Linux fields 14 and 15 include all QEMU threads, including guest execution.
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
+
+
+def measure(args, work, mode, machine):
+    reference = mode == "reference"
+    flags = "" if reference else mode
+    kernel = args.reference[0] if reference else args.kernel
     serial = work / "serial.sock"
     serial.unlink(missing_ok=True)
     command = ["qemu-system-x86_64", "-machine", machine, "-accel", args.accel,
@@ -26,7 +35,7 @@ def measure(args, work, flags, machine):
                "-m", "4096" if args.graphics else "1024", "-nic", "none", "-no-reboot",
                "-nodefaults", "-display", "none", "-monitor", "none",
                "-serial", "unix:serial.sock,server=on,wait=off",
-               "-kernel", str(args.kernel.resolve()), "-initrd", "bench.cpio",
+               "-kernel", str(kernel.resolve()), "-initrd", "reference.cpio" if reference else "bench.cpio",
                "-append", "console=ttyS0,115200 alpenglow.live=1 init=/init quiet printk.time=1 " + flags]
     if args.graphics:
         command += ["-device", "virtio-gpu-pci", "-device", "virtio-keyboard-pci"]
@@ -41,17 +50,48 @@ def measure(args, work, flags, machine):
         if args.graphics:
             console.command("for i in $(/bin/busybox seq 1 60); do test -S /run/user/770/wayland-0 "
                             "&& break; sleep 1; done; test -S /run/user/770/wayland-0", "Wayland")
+        polling = "cpuidle_haltpoll.force=1" in flags.split()
+        if polling:
+            console.command("cd /sys/devices/system/cpu && grep -qx haltpoll cpuidle/current_driver "
+                            "&& grep -qx haltpoll cpuidle/current_governor && grep -qx POLL cpu0/cpuidle/state0/name",
+                            "guest halt polling active")
+            counters = ("/bin/busybox awk '/^[0-9]+$/ {sum += $1} END {print \"POLL\", sum+0}' "
+                        "cpu*/cpuidle/state0/")
+            console.send(counters + "usage; " + counters + "time")
         console.send("dmesg | grep -E 'smp: |Run /init|Unpacking initramfs|Freeing initrd|ata[0-9]+: SATA'; "
-                     "cat /sys/devices/system/clocksource/clocksource0/available_clocksource; "
+                     "clock=/sys/devices/system/clocksource/clocksource0; "
+                     "cat $clock/available_clocksource; echo ACTIVE $(cat $clock/current_clocksource); "
                      "grep '^MemAvailable:' /proc/meminfo; "
                      "/kernel-probe && echo PROBE-OK || echo PROBE-FAILED")
-        result = console.expect(rb"\nPROBE-OK\r?\n", "kernel probe", reject=rb"\nPROBE-FAILED")
+        result = console.expect(rb"\nIDLE-BEGIN\r?\n", "idle start", reject=rb"\nPROBE-FAILED")
+        if args.accel == "kvm":
+            before = host_ticks(proc.pid)
+        result += console.expect(rb"\n?IDLE-END\r?\n", "idle end", reject=rb"\nPROBE-FAILED")
+        if args.accel == "kvm":
+            after = host_ticks(proc.pid)
+        result += console.expect(rb"\nPROBE-OK\r?\n", "kernel probe", reject=rb"\nPROBE-FAILED")
+        if args.accel == "kvm":
+            end = host_ticks(proc.pid)
         record = json.loads(re.search(rb"kernel-bench (\{[^\r\n]+\})", result).group(1))
         record["available_kb"] = int(re.search(rb"MemAvailable:\s+(\d+) kB", result).group(1))
-        if record["cpus"] != (2 if "maxcpus=2" in flags else 4):
+        if args.accel == "kvm":
+            tick_ms = 1000 / os.sysconf("SC_CLK_TCK")
+            record["host_idle_cpu_ms"] = (after - before) * tick_ms
+            record["host_work_cpu_ms"] = (end - after) * tick_ms
+        if polling:
+            console.send(counters + "usage; " + counters + "time; echo POLL-END")
+            result += console.expect(rb"\nPOLL-END\r?\n", "polling counters")
+            entries, usec, final_entries, final_usec = map(int, re.findall(rb"^POLL (\d+)\r?$", result, re.M))
+            if final_entries <= entries or final_usec <= usec:
+                raise RuntimeError("guest polling counters did not advance")
+            record["poll_entries"] = final_entries - entries
+            record["poll_ms"] = (final_usec - usec) / 1000
+        if not reference and record["cpus"] != (2 if "maxcpus=2" in flags.split() else 4):
             raise RuntimeError("guest CPU count does not match the requested control")
+        # The guest can switch to a stable TSC after secondary CPU startup.
         expect_clock = args.accel == "kvm" and flags not in ("nopv", "no-kvmclock")
-        if (b"kvm-clock" in result) != expect_clock:
+        record["kvm_clock_active"] = int(re.search(rb"^ACTIVE (\S+)", result, re.M).group(1) == b"kvm-clock")
+        if not reference and (b"kvm-clock" in result) != expect_clock:
             raise RuntimeError("unexpected KVM clock availability for " + (flags or "default"))
         if (b"ata1: SATA" in result) != (machine == "q35"):
             raise RuntimeError("unexpected SATA controller for " + machine)
@@ -85,12 +125,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path)
     parser.add_argument("initrd", type=Path)
+    parser.add_argument("--reference", nargs=2, type=Path, metavar=("KERNEL", "INITRD"),
+                        help="also boot a previous release with its own defaults")
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="tcg")
     parser.add_argument("--graphics", action="store_true", help="boot the Wayland session")
     args = parser.parse_args()
     controls = ["maxcpus=2 nohz=off highres=off", "maxcpus=2 nohz=off", "maxcpus=2", ""]
     if args.accel == "kvm":
-        controls.extend(["nopv", "no-kvmclock"])
+        controls.extend(["nopv", "no-kvmclock", "cpuidle_haltpoll.force=1"])
+    archives = {"bench.cpio": args.initrd}
+    if args.reference:
+        controls.append("reference")
+        archives["reference.cpio"] = args.reference[1]
     # Only the diskless VM can omit the controller. ISO boots still need it.
     modes = [(flags, "q35") for flags in controls] + [("", "q35,sata=off")]
     results = {mode: [] for mode in modes}
@@ -101,10 +147,11 @@ def main():
         subprocess.run(["zig", "cc", "-target", "x86_64-linux-musl", "-O2", "-static", "-s",
                         str(scripts / "bench-kernel.c"), "-o", "kernel-probe"], cwd=work, check=True)
         # Prefix a separate, padded newc archive. Neither shipping file is modified.
-        with (work / "bench.cpio").open("wb") as output, args.initrd.open("rb") as source:
-            subprocess.run(["cpio", "-o", "-H", "newc"], cwd=work, input=b"kernel-probe\n",
-                           stdout=output, check=True)
-            shutil.copyfileobj(source, output)
+        probe = subprocess.check_output(["cpio", "-o", "-H", "newc"], cwd=work, input=b"kernel-probe\n")
+        for name, initrd in archives.items():
+            with (work / name).open("wb") as output, initrd.open("rb") as source:
+                output.write(probe)
+                shutil.copyfileobj(source, output)
         for trial in range(5):
             for mode in modes:
                 flags, machine = mode
