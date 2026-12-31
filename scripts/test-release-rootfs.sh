@@ -76,11 +76,41 @@ payloads() {
 
 if [ "${1:-}" = compose-only ]; then compose "$2" "$3"; exit; fi
 
+# Keep existing providers, including links that only resolve in the image.
+stub "${tmp}/internet/rootfs/usr/sbin/mkswap"
+ln -s /bin/busybox "${tmp}/internet/rootfs/usr/sbin/swapon"
 for edition in potato internet desktop fast; do
   out="${tmp}/${edition}"
   payloads "${out}" "${edition}"
   compose "${edition}" "${out}"
   check "${edition}" "${out}" >/dev/null || fail "${edition}: release rootfs rejected"
+done
+[ ! -L "${tmp}/internet/rootfs/usr/sbin/mkswap" ] || fail 'internet: replaced existing mkswap'
+[ "$(readlink "${tmp}/internet/rootfs/usr/sbin/swapon")" = /bin/busybox ] || fail 'internet: replaced existing swapon'
+for tool in mkswap swapon; do
+  for edition in potato desktop; do
+    root="${tmp}/${edition}/rootfs"
+    [ "${root}/usr/sbin/${tool}" -ef "${root}/bin/busybox" ] || fail "${edition}: ${tool} is not BusyBox"
+  done
+  path="${tmp}/fast/rootfs/usr/sbin/${tool}"
+  [ ! -e "${path}" ] && [ ! -L "${path}" ] || fail "fast: shipped ${tool}"
+done
+
+# Run the generated mount service against a mount table, not the host's mounts.
+for edition in fast potato; do
+  (
+    cd "${tmp}/${edition}/rootfs"
+    command=$(sed -n 's/^command = //p' etc/dinit.d/mount-filesystems)
+    [ -x ".${command}" ] || fail "${edition}: missing mount service command"
+    sed 's|/proc/self/mounts|./mounts|g; s|/bin/toybox |echo |g' ".${command}" > mount.sh
+    printf '%s\n' 'proc /proc proc rw 0 0' 'sysfs /sys sysfs rw 0 0' 'devtmpfs /dev devtmpfs rw 0 0' > mounts
+    calls=$(sh mount.sh)
+    [ "${calls}" = 'mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 tmpfs /run
+mkdir -p -m 0700 /run/user/0' ] || fail "${edition}: did not restore just the missing /run"
+    echo 'tmpfs /run tmpfs rw,nosuid,nodev,noexec 0 0' >> mounts
+    calls=$(sh mount.sh)
+    [ -z "${calls}" ] || fail "${edition}: repeated init mounts: ${calls}"
+  )
 done
 
 if compose kiosk "${tmp}/kiosk" 2>"${tmp}/err"; then fail 'kiosk built with a serial login'; fi
@@ -148,6 +178,7 @@ done
 for edition in potato internet; do
   boot="${tmp}/release-${edition}/rootfs/etc/dinit.d/boot"
   grep -qx 'waits-for = alpenglow-zram' "${boot}" || fail "${edition}: missing zram service"
+  grep -qx 'depends-on = mount-filesystems' "${boot%/*}/alpenglow-kernel-policy" || fail "${edition}: policy races mounts"
   ! grep -Eq '^(depends-on|waits-for) = alpenglow-(netd|pressure)$' "${boot}" ||
     fail "${edition}: packaging applets enabled extra services"
 done
@@ -180,13 +211,14 @@ for lib in ld-linux-x86-64.so.2 libc.so.6; do
   reject_desktop 'unexpected glibc runtime'
   rm "${desktop}/usr/lib/${lib}"
 done
-for file in usr/bin/cage usr/bin/seatd usr/bin/greetd usr/bin/alpenglowed usr/lib/libvulkan.so.1 \
+for file in usr/sbin/mkswap usr/sbin/swapon \
+  usr/bin/cage usr/bin/seatd usr/bin/greetd usr/bin/alpenglowed usr/lib/libvulkan.so.1 \
   sbin/udevd sbin/udevadm usr/bin/dbus-daemon usr/libexec/iwd etc/pam.d/greetd usr/lib/security/pam_rundir.so; do
   mv "${desktop}/${file}" "${tmp}/removed"
   reject_desktop "/${file}"
   mv "${tmp}/removed" "${desktop}/${file}"
 done
-for edge in boot:greetd boot:shell-ttyS0 boot:iwd greetd:udev-coldplug iwd:dbus; do
+for edge in boot:alpenglow-zram boot:greetd boot:shell-ttyS0 boot:iwd greetd:udev-coldplug iwd:dbus; do
   unit="${units}/${edge%:*}"
   mv "${unit}" "${tmp}/original"
   sed -E "/^(depends-on|waits-for) = ${edge#*:}$/d" "${tmp}/original" > "${unit}"
