@@ -124,7 +124,7 @@ def measure(args, work, mode, machine):
         if (b"ata1: SATA" in result) != (machine == "q35"):
             raise RuntimeError("unexpected SATA controller for " + machine)
         if not reference:
-            policy = b"full" if "preempt=full" in flags.split() else b"lazy"
+            policy = b"lazy" if "preempt=lazy" in flags.split() else b"full"
             if b"Dynamic Preempt: " + policy not in result:
                 raise RuntimeError("unexpected preemption policy for " + (flags or "default"))
 
@@ -175,7 +175,7 @@ def main():
     modes = [(flags, "q35") for flags in controls] + [("", "q35,sata=off"), ("pci=lastbus=0", "q35,sata=off")]
     if args.accel == "kvm":
         modes.extend((mode, "q35,sata=off") for mode in (
-            "cpuidle_haltpoll.force=1", "preempt=full", "preempt=lazy/near", "preempt=lazy/short", "preempt=full/short"))
+            "cpuidle_haltpoll.force=1", "preempt=lazy", "preempt=lazy/near", "preempt=lazy/short", "preempt=full/short"))
     if args.disks:
         modes.extend([("candidate-disk", "q35"), ("reference-disk", "q35")])
     results = {mode: [] for mode in modes}
