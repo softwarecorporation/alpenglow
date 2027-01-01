@@ -135,15 +135,20 @@ fn confirmed_install_moves_the_verified_backup_to_the_end_of_the_disk() {
                 }
             )
         );
+        let check = Command::new("sgdisk")
+            .arg("-v")
+            .arg(&device.0)
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&check.stdout);
+        // sgdisk can recover from the other GPT copy and report success with a warning.
+        assert!(
+            check.status.success()
+                && check.stderr.is_empty()
+                && report.contains("No problems found"),
+            "{}: {report}\n{}",
+            source.display(),
+            String::from_utf8_lossy(&check.stderr)
+        );
     }
-    let check = Command::new("sgdisk")
-        .arg("-v")
-        .arg(&device.0)
-        .output()
-        .unwrap();
-    let report = String::from_utf8_lossy(&check.stdout);
-    assert!(
-        check.status.success() && report.contains("No problems found"),
-        "{report}"
-    );
 }
