@@ -71,9 +71,9 @@ case "${MODE}" in
     cat "${KCFG}/desktop-hardware.config" >> .config
     make ARCH=x86_64 CC="${CC}" olddefconfig >/dev/null
     want_y hardware DRM_AMDGPU DRM_AMD_DC DRM_I915 DRM_XE DRM_NOUVEAU HIDRAW HID_STEAM JOYSTICK_XPAD INPUT_UINPUT \
-      E1000E IGC R8169 USB_RTL8152 IA32_EMULATION NTSYNC SYSVIPC IPC_NS USER_NS SECCOMP_FILTER TMPFS_XATTR
+      E1000E IGC R8169 USB_RTL8152 IA32_EMULATION COMPAT_32BIT_TIME FUTEX NTSYNC SYSVIPC IPC_NS USER_NS SECCOMP_FILTER TMPFS_XATTR
     configure fast
-    for opt in SWAP ZRAM BCACHEFS_FS DRM IA32_EMULATION NTSYNC; do
+    for opt in SWAP ZRAM BCACHEFS_FS DRM IA32_EMULATION COMPAT_32BIT_TIME NTSYNC; do
       ! grep -q "^CONFIG_${opt}=y$" .config || fail "fast: CONFIG_${opt} must stay off"
     done
     configure minimal
