@@ -20,6 +20,9 @@ on:
       - scripts/release-assets.sh
       - scripts/stage-live-installer.sh
       - scripts/verify-release-assets.sh
+      - system/backends/appliance/packages-fast.txt
+      - system/backends/appliance/packages-internet.txt
+      - system/backends/appliance/packages-potato.txt
       - system/backends/appliance/scripts/build-kernel-aarch64.sh
 
 permissions:
