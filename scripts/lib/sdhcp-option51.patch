@@ -5,6 +5,7 @@ Keep the checksum-pinned 0.1 archive; option 51 is four bytes on send and receiv
 
 Local renewal fix: use absolute deadlines that survive the fork. Retry
 unanswered requests until T2, then broadcast until the lease expires.
+A failed renewal or rebind send warns and waits for the same retry deadline.
 Only SELECTING requests identify the offer. RENEWING and REBINDING use
 ciaddr and can receive unicast replies even when the request is broadcast.
 
@@ -22,10 +23,18 @@ ciaddr and can receive unicast replies even when the request is broadcast.
 @@ -104 +106 @@
 -hnput(unsigned char *dst, unsigned long long src, size_t n)
 +hnput(unsigned char *dst, uint32_t src, size_t n)
-@@ -227,0 +230,2 @@
+@@ -128,2 +129,0 @@
+-	socklen_t addrlen = sizeof addr;
+-	ssize_t sent;
+@@ -132,3 +132 @@
+-	if((sent = sendto(fd, data, n, 0, &addr, addrlen)) == -1)
+-		eprintf("sendto:");
+-	return sent;
++	return sendto(fd, data, n, 0, &addr, sizeof addr);
+@@ -227,0 +226,2 @@
 +			if((opt == ODlease || opt == ODrenewaltime || opt == ODrebindingtime) && len != 4)
 +				return;
-@@ -232,0 +237,8 @@
+@@ -232,0 +233,8 @@
 +}
 +
 +static uint32_t
@@ -34,15 +43,15 @@ ciaddr and can receive unicast replies even when the request is broadcast.
 +	uint32_t seconds = 0;
 +	optget(&bp, &seconds, opt, sizeof seconds);
 +	return ntohl(seconds);
-@@ -245 +257 @@
+@@ -245 +253 @@
 -hnoptput(unsigned char *p, int opt, long long data, size_t len)
 +hnoptput(unsigned char *p, int opt, uint32_t data, size_t len)
-@@ -263 +275 @@
+@@ -263 +271 @@
 -	hnput(bp.flags, Fbroadcast, sizeof bp.flags);
 +	hnput(bp.flags, how == Broadcast ? Fbroadcast : 0, sizeof bp.flags);
-@@ -275 +286,0 @@
+@@ -275 +282,0 @@
 -		/* memcpy(bp.ciaddr, client, sizeof bp.ciaddr); */
-@@ -277,2 +288,7 @@
+@@ -277,2 +284,7 @@
 -		p = optput(p, ODipaddr, client, sizeof client);
 -		p = optput(p, ODserverid, server, sizeof server);
 +		if(how == Broadcast) {
@@ -52,9 +61,15 @@ ciaddr and can receive unicast replies even when the request is broadcast.
 +			/* RFC 2131 section 4.3.2: the client already has an address. */
 +			memcpy(bp.ciaddr, client, sizeof bp.ciaddr);
 +		}
-@@ -288 +304 @@
+@@ -288,2 +300,6 @@
 -	ip = (how == Broadcast) ? IP(255, 255, 255, 255) : server;
+-	udpsend(ip, sock, &bp, p - (unsigned char *)&bp);
 +	ip = (how == Unicast) ? server : IP(255, 255, 255, 255);
++	if(udpsend(ip, sock, &bp, p - (unsigned char *)&bp) == -1) {
++		if(type != DHCPrequest || how == Broadcast)
++			eprintf("sendto:");
++		weprintf("sendto:");
++	}
 @@ -292,2 +308,2 @@
 -static int
 -dhcprecv(void)

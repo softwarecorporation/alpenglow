@@ -34,7 +34,9 @@ RUN cd sdhcp-0.1 && patch -p1 < /test/sdhcp-option51.patch && \
 RUN gcc -Os -D_BSD_SOURCE -static -o verify-width verify-width.c \
     sdhcp-0.1/util/strlcpy.c sdhcp-0.1/util/eprintf.c && ./verify-width
 RUN gcc -Os -D_BSD_SOURCE -static -o verify-retries verify-retries.c \
-    sdhcp-0.1/util/strlcpy.c sdhcp-0.1/util/eprintf.c && ./verify-retries | grep 'PASS: lease expiry'
+    sdhcp-0.1/util/strlcpy.c sdhcp-0.1/util/eprintf.c && \
+    ./verify-retries | grep 'PASS: lease expiry' && \
+    FAIL_RENEWAL=1 ./verify-retries | grep 'PASS: lease expiry after a failed renewal'
 DOCKERFILE
 cat > "${out}/verify-width.c" <<'C'
 #define main sdhcp_main
@@ -64,6 +66,7 @@ int main(void)
 C
 # Run the client through a long lease with a simulated clock. Deliver one
 # unrelated offer, then drop every renewal and rebinding response.
+# Repeat with a send error partway through renewal; all deadlines must hold.
 cat > "${out}/verify-retries.c" <<'C'
 #define main sdhcp_main
 #define fork test_fork
@@ -108,18 +111,26 @@ ssize_t test_receive(int fd, void *data, size_t n, int flags, struct sockaddr *a
 ssize_t test_send(int fd, const void *data, size_t n, int flags, const struct sockaddr *addr, socklen_t len)
 {
     static const int seconds[] = {120, 420, 570, 645, 705, 720, 840, 900, 960};
+    static int send_failed;
     unsigned char type = 0;
     if (replies < 2) return n;
     optget((Bootp *)data, &type, ODtype, 1);
     assert(elapsed == seconds[requests++] * 1000);
     if (elapsed == 960000) {
         assert(type == DHCPdiscover);
-        puts("PASS: lease expiry after five unicast and three broadcast requests");
+        puts(send_failed ? "PASS: lease expiry after a failed renewal" :
+             "PASS: lease expiry after five unicast and three broadcast requests");
         exit(0);
     }
     assert(type == DHCPrequest);
     assert(ntohl(((const struct sockaddr_in *)addr)->sin_addr.s_addr) ==
            (elapsed < 720000 ? 0xc0000201 : INADDR_BROADCAST));
+    if (elapsed == 420000 && getenv("FAIL_RENEWAL")) {
+        send_failed = 1;
+        elapsed += 1000; /* Time spent sending must not shift the next retry. */
+        errno = ENETUNREACH;
+        return -1;
+    }
     return n;
 }
 int main(void)
