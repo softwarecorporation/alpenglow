@@ -41,8 +41,8 @@ impl PackageMetadata {
 
 pub struct PackageIndex<'a> {
     pub packages: &'a [PackageMetadata],
-    name_index: HashMap<&'a str, usize>,
-    provides_index: HashMap<&'a str, usize>,
+    name_index: HashMap<&'a str, Vec<usize>>,
+    provides_index: HashMap<&'a str, Vec<usize>>,
 }
 
 #[derive(Clone)]
@@ -69,14 +69,18 @@ impl<'a: 'r, 'r> Plan<'a, 'r> {
 
 impl<'a> PackageIndex<'a> {
     pub fn new(packages: &'a [PackageMetadata]) -> Self {
-        let mut name_index = HashMap::with_capacity(packages.len());
-        let mut provides_index = HashMap::with_capacity(packages.len());
+        let mut name_index: HashMap<&str, Vec<usize>> = HashMap::with_capacity(packages.len());
+        let mut provides_index: HashMap<&str, Vec<usize>> =
+            HashMap::with_capacity(packages.len());
 
         for (i, pkg) in packages.iter().enumerate() {
             for prov in &pkg.provides {
-                provides_index.entry(parse_dep_name(prov)).or_insert(i);
+                provides_index
+                    .entry(parse_dep_name(prov))
+                    .or_default()
+                    .push(i);
             }
-            name_index.entry(pkg.name.as_str()).or_insert(i);
+            name_index.entry(pkg.name.as_str()).or_default().push(i);
         }
 
         Self {
@@ -87,11 +91,11 @@ impl<'a> PackageIndex<'a> {
     }
 
     pub fn find(&self, name: &str) -> Option<&'a PackageMetadata> {
-        if let Some(&i) = self.name_index.get(name) {
-            return Some(&self.packages[i]);
+        if let Some(i) = self.name_index.get(name).and_then(|v| v.first()) {
+            return Some(&self.packages[*i]);
         }
-        if let Some(&i) = self.provides_index.get(name) {
-            return Some(&self.packages[i]);
+        if let Some(i) = self.provides_index.get(name).and_then(|v| v.first()) {
+            return Some(&self.packages[*i]);
         }
         None
     }
@@ -152,11 +156,15 @@ impl<'a> PackageIndex<'a> {
             if name.is_empty() || satisfies(dependency, &plan.order) {
                 continue;
             }
+            // Name matches stay ahead of providers, in index order. A single
+            // surviving candidate is selected; more than one still forks.
             let mut candidates = self
-                .packages
-                .iter()
-                .filter(|pkg| pkg.name == name)
-                .chain(self.packages.iter().filter(|pkg| pkg.name != name))
+                .name_index
+                .get(name)
+                .into_iter()
+                .flatten()
+                .chain(self.provides_index.get(name).into_iter().flatten())
+                .map(|&i| &self.packages[i])
                 .filter(|pkg| pkg.satisfies_dependency(dependency))
                 .peekable();
             let mut error = OilError::FormulaNotFound(dependency.to_string());
