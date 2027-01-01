@@ -44,7 +44,7 @@ impl ApkRegistry {
         let dir = home.join(".oil").join("cache").join("system");
         std::fs::create_dir_all(&dir)?;
         Ok(dir.join(format!(
-            "apk-v2-{}-{}-{}.json.gz",
+            "apk-v3-{}-{}-{}.json.gz",
             cache_key(&self.mirror),
             cache_key(&self.branch),
             cache_key(&self.arch)
@@ -108,16 +108,7 @@ impl ApkRegistry {
             );
         }
 
-        // Deduplicate
-        let mut seen = std::collections::HashSet::new();
-        all_packages.retain(|p| {
-            if seen.contains(&p.name) {
-                false
-            } else {
-                seen.insert(p.name.clone());
-                true
-            }
-        });
+        deduplicate(&mut all_packages);
 
         if let Some(parent) = cache_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -134,6 +125,12 @@ impl ApkRegistry {
             self.mirror, self.branch, repo, self.arch
         )
     }
+}
+
+fn deduplicate(packages: &mut Vec<PackageMetadata>) {
+    // Keep the first source for each version. Installed dependents need their exact constraints.
+    let mut seen = std::collections::HashSet::new();
+    packages.retain(|p| seen.insert((p.name.clone(), p.version.clone())));
 }
 
 fn read_cache(path: &std::path::Path) -> Result<Vec<PackageMetadata>> {
@@ -496,16 +493,37 @@ mod tests {
     }
 
     #[test]
-    fn cache_namespace_does_not_reuse_indexes_with_stripped_constraints() {
+    fn retained_version_still_constrains_upgrades_after_deduplication() {
+        let mut packages = parse_apkindex(
+            "P:old-app\nV:2\n\nP:old-app\nV:1\nD:runtime<2\n\nP:old-app\nV:1\n\n\
+             P:runtime\nV:2\n\nP:app\nV:1\nD:runtime>=2\n\n",
+            "https://dl-cdn.alpinelinux.org/alpine",
+            "v3.20",
+            "main",
+            "x86_64",
+        );
+        deduplicate(&mut packages);
+        let index = super::super::PackageIndex::new(&packages);
+        let order = index.resolve_install_order(&["app".into()], |name| match name {
+            "old-app" | "runtime" => Some("1"),
+            _ => None,
+        });
+        assert!(matches!(order, Err(OilError::Install(message)) if message.contains("runtime<2")));
+        assert_eq!(index.find("old-app").unwrap().version, "2");
+        assert_eq!(packages.len(), 4);
+    }
+
+    #[test]
+    fn cache_namespace_does_not_reuse_indexes_missing_constraints_or_versions() {
         let _home = crate::test_support::IsolatedHome::new();
         let registry = ApkRegistry::new("https://attacker.example/alpine", "v3.20");
         let path = registry.cache_path().expect("cache path");
-        let legacy = path.with_file_name(format!(
-            "apk-{}-{}-{}.json.gz",
+        let suffix = format!(
+            "{}-{}-{}.json.gz",
             cache_key(&registry.mirror),
             cache_key(&registry.branch),
             cache_key(&registry.arch)
-        ));
+        );
         let packages = parse_apkindex(
             "P:app\nV:1\nD:runtime\n\n",
             "https://dl-cdn.alpinelinux.org/alpine",
@@ -513,10 +531,15 @@ mod tests {
             "community",
             "x86_64",
         );
-        write_cache(&legacy, &packages).expect("write legacy cache");
-        let error = registry.load().expect_err("old indexes must be fetched again");
-        assert!(error.to_string().contains("download host not allowed"));
-        assert!(legacy.exists());
+        for prefix in ["apk-", "apk-v2-"] {
+            let legacy = path.with_file_name(format!("{prefix}{suffix}"));
+            write_cache(&legacy, &packages).expect("write legacy cache");
+            let error = registry
+                .load()
+                .expect_err("old indexes must be fetched again");
+            assert!(error.to_string().contains("download host not allowed"));
+            assert!(legacy.exists());
+        }
     }
 
     #[test]
