@@ -28,11 +28,15 @@ WORKDIR /test
 RUN curl -fsSL https://dl.2f30.org/releases/sdhcp-0.1.tar.gz -o sdhcp.tar.gz && \
     echo '08e43f3d540f62ba9b4a72774fee39074d81f272955c84dd283d8fbaef44deed  sdhcp.tar.gz' | sha256sum -c - && \
     tar -xzf sdhcp.tar.gz
-COPY sdhcp-option51.patch verify-width.c network.sh verify-packets.py acceptance.py /test/
+COPY sdhcp-option51.patch verify-width.c verify-retries.c network.sh verify-packets.py acceptance.py /test/
 RUN cd sdhcp-0.1 && patch -p1 < /test/sdhcp-option51.patch && \
     make CC=gcc CFLAGS='-Os -D_BSD_SOURCE' LDFLAGS='-static -s'
 RUN gcc -Os -D_BSD_SOURCE -static -o verify-width verify-width.c \
     sdhcp-0.1/util/strlcpy.c sdhcp-0.1/util/eprintf.c && ./verify-width
+RUN gcc -Os -D_BSD_SOURCE -static -o verify-retries verify-retries.c \
+    sdhcp-0.1/util/strlcpy.c sdhcp-0.1/util/eprintf.c && \
+    ./verify-retries | grep 'PASS: lease expiry' && \
+    FAIL_RENEWAL=1 ./verify-retries | grep 'PASS: lease expiry after a failed renewal'
 DOCKERFILE
 cat > "${out}/verify-width.c" <<'C'
 #define main sdhcp_main
@@ -58,6 +62,82 @@ int main(void)
     assert(ntohl(t1) == 0x12345678);
     puts("x86_64 musl: option51 send length=4, receive width=4, value=0x12345678");
     return 0;
+}
+C
+# Run the client through a long lease with a simulated clock. Deliver one
+# unrelated offer, then drop every renewal and rebinding response.
+# Repeat with a send error partway through renewal; all deadlines must hold.
+cat > "${out}/verify-retries.c" <<'C'
+#define main sdhcp_main
+#define fork test_fork
+#define clock_gettime test_clock
+#define poll test_poll
+#define sendto test_send
+#define recvfrom test_receive
+#include "sdhcp-0.1/sdhcp.c"
+#undef main
+#include <assert.h>
+
+static int elapsed, replies, requests;
+pid_t test_fork(void) { return 0; }
+int test_clock(clockid_t id, struct timespec *ts)
+{
+    ts->tv_sec = elapsed / 1000;
+    ts->tv_nsec = (elapsed % 1000) * 1000000L;
+    return 0;
+}
+int test_poll(struct pollfd *fds, nfds_t n, int timeout)
+{
+    if (replies < 2) return 1;
+    assert(timeout > 0);
+    if (replies == 2) {
+        elapsed += 30000;
+        return 1;
+    }
+    elapsed += timeout;
+    return 0;
+}
+ssize_t test_receive(int fd, void *data, size_t n, int flags, struct sockaddr *addr, socklen_t *len)
+{
+    Bootp *packet = data;
+    unsigned char *p = hnoptput(packet->optdata, ODtype, replies++ == 1 ? DHCPack : DHCPoffer, 1);
+    p = hnoptput(p, ODserverid, 0xc0000201, 4);
+    p = hnoptput(p, ODlease, 960, 4);
+    p = hnoptput(p, ODrenewaltime, 120, 4);
+    p = hnoptput(p, ODrebindingtime, 720, 4);
+    *p = OBend;
+    return sizeof *packet;
+}
+ssize_t test_send(int fd, const void *data, size_t n, int flags, const struct sockaddr *addr, socklen_t len)
+{
+    static const int seconds[] = {120, 420, 570, 645, 705, 720, 840, 900, 960};
+    static int send_failed;
+    unsigned char type = 0;
+    if (replies < 2) return n;
+    optget((Bootp *)data, &type, ODtype, 1);
+    assert(elapsed == seconds[requests++] * 1000);
+    if (elapsed == 960000) {
+        assert(type == DHCPdiscover);
+        puts(send_failed ? "PASS: lease expiry after a failed renewal" :
+             "PASS: lease expiry after five unicast and three broadcast requests");
+        exit(0);
+    }
+    assert(type == DHCPrequest);
+    assert(ntohl(((const struct sockaddr_in *)addr)->sin_addr.s_addr) ==
+           (elapsed < 720000 ? 0xc0000201 : INADDR_BROADCAST));
+    if (elapsed == 420000 && getenv("FAIL_RENEWAL")) {
+        send_failed = 1;
+        elapsed += 1000; /* Time spent sending must not shift the next retry. */
+        errno = ENETUNREACH;
+        return -1;
+    }
+    return n;
+}
+int main(void)
+{
+    iflag = dflag = 0;
+    run();
+    return 1;
 }
 C
 cat > "${out}/network.sh" <<'NETWORK'

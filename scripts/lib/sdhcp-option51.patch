@@ -3,36 +3,57 @@ Backport the fixed-width lease-time types from inspected upstream commit
 https://git.2f30.org/sdhcp/commit/90b18e7b1cfcf7ab0799b917d7c4d1318ed29f57.html
 Keep the checksum-pinned 0.1 archive; option 51 is four bytes on send and receive.
 
-Local renewal fix: arm the lease alarm after daemonizing. The 0.1 child
-otherwise loses the pre-fork alarm and never sends its renewal REQUEST.
+Local renewal fix: use absolute deadlines that survive the fork. Retry
+unanswered requests until T2, then broadcast until the lease expires.
+A failed renewal or rebind send warns and waits for the same retry deadline.
 Only SELECTING requests identify the offer. RENEWING and REBINDING use
 ciaddr and can receive unicast replies even when the request is broadcast.
 
 --- a/sdhcp.c
 +++ b/sdhcp.c
-@@ -9,0 +10 @@
+@@ -9,0 +10,2 @@
++#include <limits.h>
 +#include <stdint.h>
-@@ -77 +78 @@
+@@ -77 +79 @@
 -enum { Broadcast, Unicast};
 +enum { Broadcast, Unicast, Rebind };
-@@ -96 +97 @@
+@@ -96 +98 @@
 -static unsigned long t1;
 +static uint32_t t1;
-@@ -104 +105 @@
+@@ -104 +106 @@
 -hnput(unsigned char *dst, unsigned long long src, size_t n)
 +hnput(unsigned char *dst, uint32_t src, size_t n)
-@@ -245 +246 @@
+@@ -128,2 +129,0 @@
+-	socklen_t addrlen = sizeof addr;
+-	ssize_t sent;
+@@ -132,3 +132 @@
+-	if((sent = sendto(fd, data, n, 0, &addr, addrlen)) == -1)
+-		eprintf("sendto:");
+-	return sent;
++	return sendto(fd, data, n, 0, &addr, sizeof addr);
+@@ -227,0 +226,2 @@
++			if((opt == ODlease || opt == ODrenewaltime || opt == ODrebindingtime) && len != 4)
++				return;
+@@ -232,0 +233,8 @@
++}
++
++static uint32_t
++leasetime(int opt)
++{
++	uint32_t seconds = 0;
++	optget(&bp, &seconds, opt, sizeof seconds);
++	return ntohl(seconds);
+@@ -245 +253 @@
 -hnoptput(unsigned char *p, int opt, long long data, size_t len)
 +hnoptput(unsigned char *p, int opt, uint32_t data, size_t len)
-@@ -263 +264 @@
+@@ -263 +271 @@
 -	hnput(bp.flags, Fbroadcast, sizeof bp.flags);
 +	hnput(bp.flags, how == Broadcast ? Fbroadcast : 0, sizeof bp.flags);
-@@ -275,4 +276,8 @@
+@@ -275 +282,0 @@
 -		/* memcpy(bp.ciaddr, client, sizeof bp.ciaddr); */
--		p = hnoptput(p, ODlease, t1, sizeof t1);
+@@ -277,2 +284,7 @@
 -		p = optput(p, ODipaddr, client, sizeof client);
 -		p = optput(p, ODserverid, server, sizeof server);
-+		p = hnoptput(p, ODlease, t1, sizeof t1);
 +		if(how == Broadcast) {
 +			p = optput(p, ODipaddr, client, sizeof client);
 +			p = optput(p, ODserverid, server, sizeof server);
@@ -40,22 +61,94 @@ ciaddr and can receive unicast replies even when the request is broadcast.
 +			/* RFC 2131 section 4.3.2: the client already has an address. */
 +			memcpy(bp.ciaddr, client, sizeof bp.ciaddr);
 +		}
-@@ -288 +293 @@
+@@ -288,2 +300,6 @@
 -	ip = (how == Broadcast) ? IP(255, 255, 255, 255) : server;
+-	udpsend(ip, sock, &bp, p - (unsigned char *)&bp);
 +	ip = (how == Unicast) ? server : IP(255, 255, 255, 255);
-@@ -336 +340,0 @@
++	if(udpsend(ip, sock, &bp, p - (unsigned char *)&bp) == -1) {
++		if(type != DHCPrequest || how == Broadcast)
++			eprintf("sendto:");
++		weprintf("sendto:");
++	}
+@@ -292,2 +308,2 @@
+-static int
+-dhcprecv(void)
++static int64_t
++millis(void)
+@@ -295 +311,16 @@
+-	unsigned char type;
++	struct timespec ts;
++	/* Include time spent suspended on Linux. */
++#ifdef CLOCK_BOOTTIME
++	clockid_t clock = CLOCK_BOOTTIME;
++#else
++	clockid_t clock = CLOCK_MONOTONIC;
++#endif
++	if(clock_gettime(clock, &ts) == -1)
++		eprintf("clock_gettime:");
++	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static int
++dhcprecv(int64_t deadline)
++{
++	unsigned char type = 0;
+@@ -296,0 +328,2 @@
++	int64_t left;
++	int ready;
+@@ -302,5 +335,3 @@
+-	memset(&bp, 0, sizeof bp);
+-	if(poll(&pfd, 1, -1) == -1) {
+-		if(errno != EINTR)
+-			eprintf("poll:");
+-		else
++	for(;;) {
++		left = deadline - millis();
++		if(left <= 0)
+@@ -307,0 +339,5 @@
++		ready = poll(&pfd, 1, MIN(left, INT_MAX));
++		if(ready > 0)
++			break;
++		if(ready == -1 && errno != EINTR)
++			eprintf("poll:");
+@@ -308,0 +345 @@
++	memset(&bp, 0, sizeof bp);
+@@ -311 +348 @@
+-	return type;
++	return type == Timeout ? 0 : type;
+@@ -336 +372,0 @@
 -	alarm(t1);
-@@ -341,0 +346,2 @@
-+	int daemonized = 0;
+@@ -341,0 +378,3 @@
++	int daemonized = 0, how, reply;
 +	uint32_t renew, rebind;
-@@ -371,0 +378 @@
-+		alarm(4);
-@@ -388 +394,0 @@
++	int64_t sent, deadline, rebind_at, expires, interval;
+@@ -348 +387 @@
+-	switch (dhcprecv()) {
++	switch (dhcprecv(millis() + 4000)) {
+@@ -358 +397 @@
+-	alarm(1);
++	deadline = millis() + 1000;
+@@ -361 +400 @@
+-	switch(dhcprecv()) {
++	switch(dhcprecv(deadline)) {
+@@ -363 +401,0 @@
+-		alarm(0);
+@@ -369,2 +407,2 @@
+-		optget(&bp, &t1, ODlease, sizeof t1);
+-		t1 = ntohl(t1);
++		t1 = leasetime(ODlease);
++		sent = millis();
+@@ -371,0 +410 @@
++		deadline = sent + 4000;
+@@ -379 +418 @@
+-	switch(dhcprecv()) {
++	switch(dhcprecv(deadline)) {
+@@ -388 +426,0 @@
 -		acceptlease();
-@@ -389,0 +396,2 @@
+@@ -389,0 +428,2 @@
 +	default:
 +		goto Init;
-@@ -392,11 +400,12 @@
+@@ -392,18 +432,3 @@
 -	fputs("Congrats! You should be on the 'net.\n", stdout);
 -	if(fork())
 -		exit(EXIT_SUCCESS);
@@ -67,45 +160,75 @@ ciaddr and can receive unicast replies even when the request is broadcast.
 -	case Timeout:
 -		dhcpsend(DHCPrequest, Unicast);
 -		goto Renewing;
-+	alarm(0);
-+	t1 = 0;
-+	optget(&bp, &t1, ODlease, sizeof t1);
-+	t1 = ntohl(t1);
-+	if(t1 < 3)
-+		goto Init;
+-	}
+-Renewing:
+-	switch(dhcprecv()) {
+-	case DHCPack:
+-		acceptlease();
+-		goto Bound;
+-	case DHCPnak:
++	t1 = leasetime(ODlease);
++	expires = sent + 1000LL * t1;
++	if(t1 < 3 || expires <= millis())
+@@ -411,3 +436,8 @@
+-	case Timeout:
+-		dhcpsend(DHCPrequest, Broadcast);
+-		goto Rebinding;
++	renew = leasetime(ODrenewaltime);
++	rebind = leasetime(ODrebindingtime);
++	/* RFC 2131 section 4.4.5: T1 < T2 < lease expiry. */
++	deadline = sent + (renew ? 1000LL * renew : 500LL * t1);
++	rebind_at = sent + (rebind ? 1000LL * rebind : 875LL * t1);
++	if(deadline >= rebind_at || rebind_at >= expires) {
++		deadline = sent + 500LL * t1;
++		rebind_at = sent + 875LL * t1;
+@@ -415,7 +445,6 @@
+-Rebinding:
+-	switch(dhcprecv()) {
+-	case DHCPnak: /* lease expired */
+-		goto Init;
+-	case DHCPack:
+-		acceptlease();
+-		goto Bound;
 +	acceptlease();
 +	if(!daemonized) {
 +		fputs("Congrats! You should be on the 'net.\n", stdout);
 +		if(fork())
 +			exit(EXIT_SUCCESS);
 +		daemonized = 1;
-@@ -403,0 +413,8 @@
-+	/* fork clears the child's alarm; start the lease timer in the child. */
-+	renew = t1 / 2;
-+	rebind = t1 - (t1 / 8 ? t1 / 8 : 1);
-+	alarm(renew);
-+	while(dhcprecv() != Timeout)
+@@ -422,0 +452,24 @@
++	while(dhcprecv(deadline) != Timeout)
 +		; /* discard unsolicited packets without restarting the timer */
-+	dhcpsend(DHCPrequest, Unicast);
-+	alarm(rebind - renew);
-@@ -407 +423,0 @@
--		acceptlease();
-@@ -412 +428,2 @@
--		dhcpsend(DHCPrequest, Broadcast);
-+		dhcpsend(DHCPrequest, Rebind);
-+		alarm(t1 - rebind);
-@@ -413,0 +431,2 @@
-+	default:
-+		goto Renewing;
-@@ -416,0 +436 @@
-+	case Timeout:
-@@ -420 +440 @@
--		acceptlease();
-+		optget(&bp, server, ODserverid, sizeof server);
-@@ -421,0 +442,2 @@
-+	default:
-+		goto Rebinding;
-@@ -481 +503,2 @@
++	for(;;) {
++		sent = millis();
++		if(sent >= expires)
++			goto Init;
++		how = sent < rebind_at ? Unicast : Rebind;
++		deadline = how == Unicast ? rebind_at : expires;
++		/* Retry halfway to the next boundary, at least 60s apart within a state. */
++		interval = (deadline - sent) / 2;
++		if(interval < 60000)
++			interval = 60000;
++		deadline = MIN(sent + interval, deadline);
++		dhcpsend(DHCPrequest, how);
++		do {
++			reply = dhcprecv(deadline);
++		} while(reply != Timeout && reply != DHCPack && reply != DHCPnak);
++		if(reply == DHCPnak || millis() >= expires)
++			goto Init;
++		if(reply == DHCPack) {
++			optget(&bp, server, ODserverid, sizeof server);
++			goto Bound;
++		}
++	}
+@@ -425,4 +477,0 @@
+-static void nop(int unused) {
+-	(void) unused;
+-}
+-
+@@ -469 +517,0 @@
+-	signal(SIGALRM, nop);
+@@ -481 +529,2 @@
 -	iptoaddr(&addr, IP(255, 255, 255, 255), 68);
 +	/* SO_BINDTODEVICE limits both broadcast offers and unicast ACKs to ifname. */
 +	iptoaddr(&addr, IP(0, 0, 0, 0), 68);
