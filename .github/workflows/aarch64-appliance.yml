@@ -16,14 +16,24 @@ on:
       - scripts/lib/arm64-kernel-image.sh
       - scripts/lib/assemble-rootfs.sh
       - scripts/lib/initramfs-codec-identity.sh
+      - scripts/lib/sdhcp-option51.patch
       - scripts/lib/toybox-safety.sh
       - scripts/release-assets.sh
       - scripts/stage-live-installer.sh
       - scripts/verify-release-assets.sh
+      - system/backends/appliance/dinit/alpenglow-kernel-policy
+      - system/backends/appliance/dinit/alpenglow-zram
+      - system/backends/appliance/dinit/state-mount
+      - system/backends/appliance/kernel/**
+      - system/backends/appliance/kernel-policy-internet.json
+      - system/backends/appliance/kernel-policy-potato.json
       - system/backends/appliance/packages-fast.txt
       - system/backends/appliance/packages-internet.txt
       - system/backends/appliance/packages-potato.txt
       - system/backends/appliance/scripts/build-kernel-aarch64.sh
+      - system/backends/appliance/scripts/mount-state-paths.sh
+      - system/backends/appliance/scripts/mount-state.sh
+      - system/backends/appliance/scripts/start-sdhcp.sh
 
 permissions:
   contents: read
