@@ -116,6 +116,7 @@ assert_contains system/appliance/filesystems/rootfs-layout.json '"default_mode":
 # state-mounts.json validation
 assert_contains system/appliance/filesystems/state-mounts.json '"target": "/home"'
 assert_contains system/appliance/filesystems/state-mounts.json '"target": "/var/lib/alpenglow"'
+assert_contains system/appliance/filesystems/state-mounts.json '"target": "/var/lib/iwd"'
 assert_contains system/appliance/filesystems/state-mounts.json '"format": "bcachefs"'
 sh scripts/test-mount-state-paths.sh
 # Release images: fail-fast build, and rootfs contents per editions.toml.

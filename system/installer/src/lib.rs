@@ -179,21 +179,30 @@ where
 }
 
 /// Parses installer argv: optional `--tui`, then optional source and target paths.
-pub fn parse_installer_args<I>(args: I) -> (bool, PathBuf, Option<PathBuf>)
+pub fn parse_installer_args<I>(args: I) -> (bool, Option<String>, PathBuf, Option<PathBuf>)
 where
     I: IntoIterator<Item = OsString>,
 {
     let mut tui = false;
+    let mut confirm: Option<String> = None;
     let mut positionals = Vec::new();
-    for arg in args {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
         if arg == "--tui" {
             tui = true;
+        } else if arg == "--confirm" {
+            // The name the operator already read from the disk prompt. An empty
+            // value, or one that is not that disk, writes nothing.
+            let Some(name) = args.next() else {
+                return (tui, Some(String::new()), default_live_source(), None);
+            };
+            confirm = Some(name.to_string_lossy().into_owned());
         } else {
             positionals.push(arg);
         }
     }
     let (source, target) = parse_install_args(positionals);
-    (tui, source, target)
+    (tui, confirm, source, target)
 }
 
 /// Shared installer entry (`alpenglow-install --tui` enables the TUI).
@@ -209,12 +218,14 @@ where
     I: IntoIterator<Item = OsString>,
     F: FnOnce(&Path, &DiskIdentity) -> Result<Option<String>, String>,
 {
-    let (tui, source, target) = parse_installer_args(args);
+    let (tui, supplied, source, target) = parse_installer_args(args);
     let Some(target) = target else {
-        eprintln!("usage: alpenglow-install [--tui] <source.img|source.img.zst> <target-disk>");
+        eprintln!(
+            "usage: alpenglow-install [--tui] [--confirm DISK] <source.img|source.img.zst> <target-disk>"
+        );
         return 2;
     };
-    let result = if tui {
+    let result = if tui || supplied.is_some() {
         let disk = match inspect_install_disk(&target) {
             Ok(disk) => disk,
             Err(error) => {
@@ -222,8 +233,16 @@ where
                 return 1;
             }
         };
-        match confirm(&source, &disk) {
-            Ok(Some(confirmation)) => install_image_to_disk(&source, &disk, &confirmation),
+        let confirmed = match supplied {
+            Some(name) => Ok(if name.is_empty() { None } else { Some(name) }),
+            None => confirm(&source, &disk),
+        };
+        match confirmed {
+            Ok(Some(confirmation)) => {
+                // Read the written bytes back and move the backup GPT, same as the GUI.
+                install_image_to_disk_verified(&source, &disk, &confirmation, |_| {})
+                    .map(|(bytes, _)| bytes)
+            }
             Ok(None) => {
                 println!("Installation cancelled; no data written.");
                 return 0;
@@ -770,8 +789,9 @@ mod tests {
     #[test]
     fn test_parse_installer_args_empty() {
         let args: Vec<OsString> = vec![];
-        let (tui, source, target) = parse_installer_args(args);
+        let (tui, confirm, source, target) = parse_installer_args(args);
         assert_eq!(tui, false);
+        assert_eq!(confirm, None);
         assert_eq!(source, default_live_source());
         assert_eq!(target, None);
     }
@@ -779,8 +799,9 @@ mod tests {
     #[test]
     fn test_parse_installer_args_tui_only() {
         let args: Vec<OsString> = vec![OsString::from("--tui")];
-        let (tui, source, target) = parse_installer_args(args);
+        let (tui, confirm, source, target) = parse_installer_args(args);
         assert_eq!(tui, true);
+        assert_eq!(confirm, None);
         assert_eq!(source, default_live_source());
         assert_eq!(target, None);
     }
@@ -788,8 +809,9 @@ mod tests {
     #[test]
     fn test_parse_installer_args_source_only() {
         let args: Vec<OsString> = vec![OsString::from("source.img")];
-        let (tui, source, target) = parse_installer_args(args);
+        let (tui, confirm, source, target) = parse_installer_args(args);
         assert_eq!(tui, false);
+        assert_eq!(confirm, None);
         assert_eq!(source, PathBuf::from("source.img"));
         assert_eq!(target, None);
     }
@@ -797,8 +819,9 @@ mod tests {
     #[test]
     fn test_parse_installer_args_tui_and_source() {
         let args: Vec<OsString> = vec![OsString::from("--tui"), OsString::from("source.img")];
-        let (tui, source, target) = parse_installer_args(args);
+        let (tui, confirm, source, target) = parse_installer_args(args);
         assert_eq!(tui, true);
+        assert_eq!(confirm, None);
         assert_eq!(source, PathBuf::from("source.img"));
         assert_eq!(target, None);
     }
@@ -810,8 +833,9 @@ mod tests {
             OsString::from("source.img"),
             OsString::from("/dev/sda"),
         ];
-        let (tui, source, target) = parse_installer_args(args);
+        let (tui, confirm, source, target) = parse_installer_args(args);
         assert_eq!(tui, true);
+        assert_eq!(confirm, None);
         assert_eq!(source, PathBuf::from("source.img"));
         assert_eq!(target, Some(PathBuf::from("/dev/sda")));
     }
@@ -823,10 +847,45 @@ mod tests {
             OsString::from("--tui"),
             OsString::from("/dev/sda"),
         ];
-        let (tui, source, target) = parse_installer_args(args);
+        let (tui, confirm, source, target) = parse_installer_args(args);
         assert_eq!(tui, true);
+        assert_eq!(confirm, None);
         assert_eq!(source, PathBuf::from("source.img"));
         assert_eq!(target, Some(PathBuf::from("/dev/sda")));
+    }
+
+    #[test]
+    fn test_parse_installer_args_confirm_names_the_disk() {
+        let args: Vec<OsString> = vec![
+            OsString::from("--confirm"),
+            OsString::from("vda"),
+            OsString::from("source.img.zst"),
+            OsString::from("/dev/vda"),
+        ];
+        let (tui, confirm, source, target) = parse_installer_args(args);
+        assert_eq!(tui, false);
+        assert_eq!(confirm.as_deref(), Some("vda"));
+        assert_eq!(source, PathBuf::from("source.img.zst"));
+        assert_eq!(target, Some(PathBuf::from("/dev/vda")));
+    }
+
+    #[test]
+    fn test_parse_installer_args_confirm_without_a_name_writes_nothing() {
+        let args: Vec<OsString> = vec![
+            OsString::from("--confirm"),
+            OsString::from("source.img"),
+            OsString::from("/dev/vda"),
+        ];
+        let (tui, confirm, source, target) = parse_installer_args(vec![OsString::from("--confirm")]);
+        assert_eq!(tui, false);
+        assert_eq!(confirm.as_deref(), Some(""));
+        assert_eq!(source, default_live_source());
+        assert_eq!(target, None);
+        let (tui, confirm, source, target) = parse_installer_args(args);
+        assert_eq!(tui, false);
+        assert_eq!(confirm.as_deref(), Some("source.img"));
+        assert_eq!(source, PathBuf::from("/dev/vda"));
+        assert_eq!(target, None);
     }
 
     #[test]

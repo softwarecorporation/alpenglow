@@ -108,7 +108,7 @@ for sku in potato fast; do
   assert_contains "${native_minimal}/etc/dinit.d/shell-ttyS0" '^depends-on = state-mount$'
   [ -x "${native_minimal}/usr/local/bin/mount-state.sh" ] || fail "${sku} state mount script missing"
   [ -f "${native_minimal}/usr/local/bin/mount-state-paths.sh" ] || fail "${sku} state path script missing"
-  for dir in home var/lib/alpenglow var/cache/alpenglow var/log/alpenglow; do
+  for dir in home var/lib/alpenglow var/lib/iwd var/cache/alpenglow var/log/alpenglow; do
     [ -d "${native_minimal}/${dir}" ] || fail "${sku} state bind target missing: ${dir}"
   done
 done

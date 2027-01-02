@@ -99,10 +99,14 @@ setup_state_paths() {
   ensure_state_dir "${state_root}/var/log/alpenglow" 0:0 0700 alpenglow_log || return 1
   # Oil's package root: installed packages and their database.
   ensure_state_dir "${state_root}/oil" 0:0 0755 oil_root || return 1
+  # iwd writes saved networks here when STATE_DIRECTORY is unset. root:root 0700
+  # keeps passphrases out of the desktop user's tree and the world-readable image.
+  ensure_state_dir "${state_root}/var/lib/iwd" 0:0 0700 var_lib_iwd || return 1
 
-  # All five binds are required for persistent state to be ready.
+  # All six binds are required for persistent state to be ready.
   bind_state_dir "${state_root}/home" "${target_root}/home" || return 1
   bind_state_dir "${state_root}/var/lib/alpenglow" "${target_root}/var/lib/alpenglow" || return 1
+  bind_state_dir "${state_root}/var/lib/iwd" "${target_root}/var/lib/iwd" || return 1
   bind_state_dir "${state_root}/var/cache/alpenglow" "${target_root}/var/cache/alpenglow" || return 1
   bind_state_dir "${state_root}/var/log/alpenglow" "${target_root}/var/log/alpenglow" || return 1
   bind_state_dir "${state_root}/oil" "${target_root}/opt/oil" || return 1

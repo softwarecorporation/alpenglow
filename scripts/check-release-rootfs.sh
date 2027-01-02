@@ -145,6 +145,7 @@ if [ "${ALPENGLOW_SKU}" = desktop ] && [ "${ALPENGLOW_DESKTOP_FULL:-1}" = 1 ] &&
   locked_accounts root messagebus
   grep -q '^alpenglow:x:770:770:' "${ROOTFS}/etc/passwd" || problem 'alpenglow must use the state owner 770:770'
   grep -q '^alpenglow:x:770:' "${ROOTFS}/etc/group" || problem 'seatd requires the alpenglow group at GID 770'
+  grep -qx 'netdev:x:28:alpenglow' "${ROOTFS}/etc/group" || problem 'iwd requires alpenglow in netdev at GID 28'
   grep -Eq '^command = /usr/bin/seatd -g alpenglow( |$)' "${units}/seatd" || problem 'seatd must grant access to alpenglow'
 
   if [ -n "${session_service}" ]; then

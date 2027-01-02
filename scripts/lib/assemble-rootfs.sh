@@ -396,7 +396,7 @@ _assemble_lean_service_units() {
   cp "${BACKEND_DIR}/scripts/mount-state.sh" "${BACKEND_DIR}/scripts/mount-state-paths.sh" \
     "${ROOTFS_DIR}/usr/local/bin/"
   chmod 755 "${ROOTFS_DIR}/usr/local/bin/mount-state.sh"
-  for dir in home var/lib/alpenglow var/cache/alpenglow var/log/alpenglow; do
+  for dir in home var/lib/alpenglow var/lib/iwd var/cache/alpenglow var/log/alpenglow; do
     mkdir -p "${ROOTFS_DIR}/${dir}"
   done
   # Edition kernel policy (editions.toml kernel_policy) and zram swap.
@@ -632,7 +632,7 @@ _assemble_minimal_rootfs() {
     printf '%s\n' 'depends-on = mount-filesystems' >> "${ROOTFS_DIR}/etc/dinit.d/state-mount"
     printf '%s\n' 'depends-on = state-mount' >> "${ROOTFS_DIR}/etc/dinit.d/${SHELL_SERVICE}"
     cp "${BACKEND_DIR}/scripts/mount-state.sh" "${BACKEND_DIR}/scripts/mount-state-paths.sh" "${ROOTFS_DIR}/usr/local/bin/"
-    mkdir -p "${ROOTFS_DIR}/home" "${ROOTFS_DIR}/var/lib/alpenglow" "${ROOTFS_DIR}/var/cache/alpenglow" "${ROOTFS_DIR}/var/log/alpenglow"
+    mkdir -p "${ROOTFS_DIR}/home" "${ROOTFS_DIR}/var/lib/alpenglow" "${ROOTFS_DIR}/var/lib/iwd" "${ROOTFS_DIR}/var/cache/alpenglow" "${ROOTFS_DIR}/var/log/alpenglow"
   fi
   if [ "${FAST:-0}" = "1" ]; then
     BOOT_SERVICES="${SHELL_SERVICE} mount-filesystems"

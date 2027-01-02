@@ -23,6 +23,7 @@ Future filesystem experiments should stay separate from current immutable builds
 | `/dev/shm` | tmpfs | `nosuid,nodev,mode=1777,size=256m` | Wayland and compositor shared memory |
 | `/home` | bind from `/state/home` | bind | User workspaces |
 | `/var/lib/alpenglow` | bind from `/state/var/lib/alpenglow` | bind | Browser profiles, system state, plugin state, Oil state |
+| `/var/lib/iwd` | bind from `/state/var/lib/iwd` | bind | Saved Wi-Fi networks, root-only |
 | `/var/cache/alpenglow` | bind from `/state/var/cache/alpenglow` | bind | Browser and service cache |
 | `/var/log/alpenglow` | bind from `/state/var/log/alpenglow` | bind | Appliance logs |
 

@@ -210,7 +210,7 @@ fi
 # ── 7. Install state partition (first-boot setup) ──────────────────
 echo "→ Setting up state partition..."
 if sudo mount "${LOOP_STATE}" "${MNT_STATE}" 2>/dev/null; then
-  sudo mkdir -p "${MNT_STATE}/home" "${MNT_STATE}/var/lib/alpenglow" "${MNT_STATE}/var/cache/alpenglow" "${MNT_STATE}/var/log/alpenglow"
+  sudo mkdir -p "${MNT_STATE}/home" "${MNT_STATE}/var/lib/alpenglow" "${MNT_STATE}/var/lib/iwd" "${MNT_STATE}/var/cache/alpenglow" "${MNT_STATE}/var/log/alpenglow"
   sudo chmod 700 "${MNT_STATE}"
   sudo umount "${MNT_STATE}"
 else

@@ -318,12 +318,13 @@ fn install_args_accept_source_and_target() {
 
 #[test]
 fn installer_args_strip_tui_flag() {
-    let (tui, source, target) = parse_installer_args([
+    let (tui, confirm, source, target) = parse_installer_args([
         OsString::from("--tui"),
         OsString::from("a.img"),
         OsString::from("/dev/vdb"),
     ]);
     assert!(tui);
+    assert_eq!(confirm, None);
     assert_eq!(source, PathBuf::from("a.img"));
     assert_eq!(target, Some(PathBuf::from("/dev/vdb")));
 }

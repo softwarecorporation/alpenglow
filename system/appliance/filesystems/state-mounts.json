@@ -26,6 +26,13 @@
       "purpose": "system state namespace"
     },
     {
+      "source": "/state/var/lib/iwd",
+      "target": "/var/lib/iwd",
+      "owner": "root:root",
+      "mode": "0700",
+      "purpose": "saved Wi-Fi networks"
+    },
+    {
       "source": "/state/var/cache/alpenglow",
       "target": "/var/cache/alpenglow",
       "owner": "alpenglow:alpenglow",
@@ -102,6 +109,11 @@
       "path": "/state/var/lib/alpenglow/oil",
       "owner": "root:root",
       "mode": "0755"
+    },
+    {
+      "path": "/state/var/lib/iwd",
+      "owner": "root:root",
+      "mode": "0700"
     },
     {
       "path": "/state/var/cache/alpenglow",

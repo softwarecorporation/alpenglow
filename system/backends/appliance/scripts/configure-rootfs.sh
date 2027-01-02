@@ -262,6 +262,17 @@ if boot_has iwd; then
   ensure_user messagebus 783 783 /var/empty
   ensure_locked_accounts messagebus
   mkdir -p "${ROOTFS}/var/empty"
+  # iwd's D-Bus policy allows netdev, not the unused iwd group.
+  ensure_group netdev 28
+  if ! grep -Eq '^netdev:([^:]*:){2}(.*,)?alpenglow(,.*)?$' "${ROOTFS}/etc/group"; then
+    awk -F: -v OFS=: '
+      $1 == "netdev" && ("," $4 ",") !~ /,alpenglow,/ {
+        $4 = ($4 == "" ? "alpenglow" : $4 ",alpenglow")
+      }
+      { print }
+    ' "${ROOTFS}/etc/group" > "${ROOTFS}/etc/group.new"
+    mv "${ROOTFS}/etc/group.new" "${ROOTFS}/etc/group"
+  fi
 fi
 
 case "${SESSION}" in

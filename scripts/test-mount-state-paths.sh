@@ -9,8 +9,8 @@ stage="setup"
 test_status=0
 trap 'test_status=$?; if [ "${test_status}" -ne 0 ]; then echo "test-mount-state-paths: failed at ${stage}" >&2; fi; rm -rf "${tmp}"' EXIT INT TERM
 mkdir -p "${tmp}/bin" "${tmp}/state" "${tmp}/target/home" \
-  "${tmp}/target/var/lib/alpenglow" "${tmp}/target/var/cache/alpenglow" \
-  "${tmp}/target/var/log/alpenglow"
+  "${tmp}/target/var/lib/alpenglow" "${tmp}/target/var/lib/iwd" \
+  "${tmp}/target/var/cache/alpenglow" "${tmp}/target/var/log/alpenglow"
 
 cat >"${tmp}/bin/chown" <<'EOF'
 #!/bin/sh
@@ -50,10 +50,14 @@ export STATE_TEST_MOUNT_LOG="${tmp}/mount.log"
 . "${helper}"
 stage="fresh paths"
 setup_state_paths "${tmp}/state" "${tmp}/target"
-[ "$(wc -l <"${STATE_TEST_MOUNT_LOG}" | tr -d ' ')" -eq 5 ]
+[ "$(wc -l <"${STATE_TEST_MOUNT_LOG}" | tr -d ' ')" -eq 6 ]
 # Oil packages persist: /opt/oil is /state/oil, created when missing.
 grep -Fxq -- "--bind ${tmp}/state/oil ${tmp}/target/opt/oil" "${STATE_TEST_MOUNT_LOG}"
 [ -d "${tmp}/state/oil" ] && [ -d "${tmp}/target/opt/oil" ]
+# Saved Wi-Fi networks persist as root:root 0700, outside the desktop user's tree.
+grep -Fxq -- "--bind ${tmp}/state/var/lib/iwd ${tmp}/target/var/lib/iwd" "${STATE_TEST_MOUNT_LOG}"
+grep -Fq "0:0 ${tmp}/state/var/lib/iwd" "${STATE_TEST_CHOWN_LOG}"
+[ "$(stat -c %a "${tmp}/state/var/lib/iwd" 2>/dev/null || stat -f %Lp "${tmp}/state/var/lib/iwd")" = 700 ]
 grep -Fq "770:770 ${tmp}/state/var/lib/alpenglow/browser/profiles" "${STATE_TEST_CHOWN_LOG}"
 [ "$(stat -c %a "${tmp}/state/var/lib/alpenglow/browser/profiles" 2>/dev/null || stat -f %Lp "${tmp}/state/var/lib/alpenglow/browser/profiles")" = 700 ]
 
